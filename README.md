@@ -60,8 +60,10 @@ files** instead.
   TV debates, YouTube, social video, a
   livestream, a video file or an image.
   It plays live through the lens with
-  face reading, skipping frames if needed
-  to stay live. RECORD saves it. Some
+  face reading. SOUND (on by default)
+  streams picture and sound together like
+  a video call; turn it off for the
+  simpler silent player. RECORD saves it. Some
   sites (YouTube especially) can block
   cloud servers, so not every link plays.
 - **Glasses stream** (laptop only):

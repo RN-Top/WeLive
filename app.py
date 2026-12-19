@@ -2385,14 +2385,27 @@ def page_browser():
         "I'll use this on public broadcasts or "
         "people who agreed to it."
     )
+    sound = st.toggle(
+        "SOUND", value=True,
+        help="Plays picture and sound together. "
+             "Turn off for the simpler silent "
+             "player.",
+    )
     record = st.toggle("RECORD", value=False)
     running = st.toggle("PLAY", value=False,
                         disabled=not (url and ok))
     path = rec_path("browser")
     if not running:
+        _sound_stop(
+            st.session_state.get("wl_sound", {})
+        )
         show_recording(path)
         return
     url = url.strip()
+    if sound:
+        _browse(url, cfg, glasses, record, path,
+                sound=True)
+        return
     gate = stream_gate()
     if not gate.acquire(timeout=3):
         st.warning("ANOTHER STREAM IS ALREADY PLAYING "
@@ -2414,7 +2427,128 @@ def stream_gate():
     return threading.Semaphore(1)
 
 
-def _browse(url, cfg, glasses, record, path):
+# Picture AND sound together, so the
+# player streams like a video call.
+SOUND_FORMAT = (
+    "best[height<=720][protocol^=m3u8]"
+    "[acodec!=none]"
+    "/b[height<=720][acodec!=none][vcodec!=none]"
+    "/b[acodec!=none][vcodec!=none]/b"
+)
+
+
+def _sound_source(url, kind, info, state):
+    """Open the link as a player with sound.
+
+    Runs when the stream starts. Direct
+    links open straight away; pages go
+    through yt-dlp, piped in as it arrives.
+    """
+    from aiortc.contrib.media import MediaPlayer
+
+    _sound_stop(state)
+    if kind == "direct":
+        return MediaPlayer(
+            url, timeout=20,
+            options={"rw_timeout": "20000000"},
+        )
+    cmd = ytdlp_cmd() + [
+        "-q", "-f", SOUND_FORMAT,
+        "--hls-use-mpegts", "-o", "-",
+    ]
+    if info and os.path.exists(info):
+        cmd += ["--load-info-json", info]
+    else:
+        cmd += [url]
+    log = tempfile.TemporaryFile()
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=log,
+        start_new_session=True,
+    )
+    state["proc"] = proc
+    state["log"] = log
+    return MediaPlayer(proc.stdout, timeout=60)
+
+
+def _sound_stop(state):
+    """Stop yt-dlp and the FFmpeg it runs."""
+    proc = state.pop("proc", None)
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    log = state.pop("log", None)
+    if log is not None:
+        log.seek(0)
+        lines = log.read().decode(
+            errors="ignore"
+        ).splitlines()
+        errs = [x for x in lines if "ERROR" in x]
+        state["last_error"] = errs[-1] if errs else ""
+        log.close()
+
+
+def _sound_play(url, kind, live, info, proc,
+                record, path):
+    """Stream the link with sound, through the
+    lens, like a video call."""
+    state = st.session_state.setdefault(
+        "wl_sound", {}
+    )
+
+    def factory():
+        return _sound_source(url, kind, info, state)
+
+    def callback(frame):
+        img = frame.to_ndarray(format="bgr24")
+        out = proc.process(img)
+        return av.VideoFrame.from_ndarray(
+            out, format="bgr24"
+        )
+
+    def recorder():
+        return MediaRecorder(path, format="mp4")
+
+    config, relay = rtc_config()
+    if not relay:
+        note("No relay server set. If the video "
+             "never connects, add Twilio keys "
+             "to Streamlit secrets.")
+    note("Tap the speaker on the video if it's "
+         "muted. It can take up to a minute to "
+         "start.")
+    slug = abs(hash(url)) % 10 ** 8
+    ctx = webrtc_streamer(
+        key=f"wl-sound-{slug}-{int(record)}",
+        mode=WebRtcMode.RECVONLY,
+        rtc_configuration=config,
+        media_stream_constraints={
+            "video": True,
+            "audio": True,
+        },
+        desired_playing_state=True,
+        player_factory=factory,
+        video_frame_callback=callback,
+        async_processing=True,
+        out_recorder_factory=(
+            recorder if record else None
+        ),
+    )
+    if not ctx.state.playing:
+        _sound_stop(state)
+        err = state.get("last_error")
+        if err:
+            st.error(f"THE STREAM STOPPED. {err[:200]}")
+        show_recording(path)
+
+
+def _browse(url, cfg, glasses, record, path,
+            sound=False):
     finding = st.empty()
 
     def beat(sec):
@@ -2441,19 +2575,39 @@ def _browse(url, cfg, glasses, record, path):
         except Exception as e:
             st.error(f"CAN'T LOAD THAT IMAGE. {e}")
         return
-    # Every play gets a fresh face model,
-    # because its clock must only go forward.
-    old = st.session_state.pop("wl_browser", None)
-    if old is not None:
-        old.finder.close()
     # Read faces at 640 wide for speed on
     # the free server.
     cfg = dict(cfg, detail=min(cfg["detail"], 640))
-    proc = LiveProcessor(mpath, cfg)
-    proc.set_cfg(cfg, glasses, record)
-    st.session_state["wl_browser"] = proc
-    run_link(url, kind, live, proc, record, path,
-             info)
+    if sound:
+        # The sound player keeps running
+        # across page reruns, so it keeps
+        # one face model per link.
+        held = st.session_state.get("wl_sound_proc")
+        if held is None or held[0] != url:
+            if held is not None:
+                held[1].finder.close()
+            held = (url, LiveProcessor(mpath, cfg))
+            st.session_state["wl_sound_proc"] = held
+        proc = held[1]
+        proc.set_cfg(cfg, glasses, record)
+    else:
+        # Every play gets a fresh face model,
+        # because its clock must only go
+        # forward.
+        old = st.session_state.pop(
+            "wl_browser", None
+        )
+        if old is not None:
+            old.finder.close()
+        proc = LiveProcessor(mpath, cfg)
+        proc.set_cfg(cfg, glasses, record)
+        st.session_state["wl_browser"] = proc
+    if sound:
+        _sound_play(url, kind, live, info, proc,
+                    record, path)
+    else:
+        run_link(url, kind, live, proc, record,
+                 path, info)
 
 
 # ==============================
