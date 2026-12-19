@@ -395,6 +395,26 @@ def find_events(z, times, fidx, names, cfg):
     return events
 
 
+def top_moves(names, vals, is_z, n=3):
+    """Strongest movements right now.
+
+    Returns list of (label, 0-1 bar fill).
+    """
+    order = np.argsort(vals)[::-1][:n]
+    out = []
+    for j in order:
+        v = float(vals[j])
+        code = short(names[j])
+        if is_z:
+            lab = f"{code} {v:+.1f}"
+            fill = min(max(v, 0) / 6.0, 1.0)
+        else:
+            lab = f"{code} {v * 100:.0f}%"
+            fill = min(max(v, 0), 1.0)
+        out.append((lab, fill))
+    return out
+
+
 class LiveTracker:
     """Same idea, one frame at a time."""
 
@@ -410,6 +430,7 @@ class LiveTracker:
         self.sd = None
         self.open = {}
         self.recent = []
+        self.top = []
 
     def set_cfg(self, cfg):
         self.cfg = dict(cfg)
@@ -420,6 +441,7 @@ class LiveTracker:
         if self.mu is None:
             return self._calibrate(t, row)
         z = (row - self.mu) / self.sd
+        self.top = top_moves(self.names, z, True)
         lo = cfg["min_ms"] / 1000.0
         hi = cfg["max_ms"] / 1000.0
         for j, name in enumerate(self.names):
@@ -454,6 +476,7 @@ class LiveTracker:
         if self.t0 is None:
             self.t0 = t
         self.buf.append(row)
+        self.top = top_moves(self.names, row, False)
         left = self.cfg["base_s"] - (t - self.t0)
         if left <= 0 and len(self.buf) >= 10:
             arr = np.array(self.buf)
@@ -562,7 +585,41 @@ def brackets(img, box, s):
               (cx, cy + dy * ln), th)
 
 
-def draw(bgr, pts, labels, status, glasses):
+def meters(img, items, s):
+    """'READING' panel, bottom left."""
+    if not items:
+        return
+    h, w = img.shape[:2]
+    m = int(10 * s)
+    bw = int(150 * s)
+    bh = int(10 * s)
+    row = int(30 * s)
+    top = h - m - row * len(items) - int(40 * s)
+    y = text_bar(img, "READING", m, top, s)
+    y += int(10 * s)
+    for lab, fill in items:
+        cv2.putText(
+            img, lab, (m, y + bh), FONT, 0.55 * s,
+            BLACK, max(1, int(4 * s)), cv2.LINE_AA,
+        )
+        cv2.putText(
+            img, lab, (m, y + bh), FONT, 0.55 * s,
+            WHITE, 1, cv2.LINE_AA,
+        )
+        x0 = m + int(110 * s)
+        cv2.rectangle(img, (x0, y), (x0 + bw, y + bh),
+                      BLACK, -1)
+        cv2.rectangle(img, (x0, y), (x0 + bw, y + bh),
+                      WHITE, 1)
+        fw = int(bw * fill)
+        if fw > 0:
+            cv2.rectangle(img, (x0, y),
+                          (x0 + fw, y + bh), WHITE, -1)
+        y += row
+
+
+def draw(bgr, pts, labels, status, glasses,
+         reading=None):
     """Return a new frame with the overlay.
 
     pts: face points (0-1) or None.
@@ -577,6 +634,7 @@ def draw(bgr, pts, labels, status, glasses):
     text_bar(img, f"WE LIVE // {status}", m, m, s)
     if pts is None:
         return img
+    meters(img, reading, s)
     box = face_box(pts, w, h)
     brackets(img, box, s)
     if labels:
@@ -767,7 +825,8 @@ class LiveProcessor:
                     ms / 1000.0, row
                 )
             return draw(
-                bgr, pts, labels, status, self.glasses
+                bgr, pts, labels, status,
+                self.glasses, self.tracker.top,
             )
 
 
@@ -1026,6 +1085,14 @@ def page_phone():
 
     mode = "environment" if facing == "BACK" \
         else "user"
+    # "exact" makes the phone obey. A plain
+    # value is only a hint and gets ignored.
+    if mode == "environment":
+        video = {"facingMode": {"exact": mode}}
+    else:
+        video = {"facingMode": mode}
+    note("After switching camera, tap START "
+         "again.")
     config, relay = rtc_config()
     if not relay:
         note("No relay server set. If the video "
@@ -1036,7 +1103,7 @@ def page_phone():
         mode=WebRtcMode.SENDRECV,
         rtc_configuration=config,
         media_stream_constraints={
-            "video": {"facingMode": mode},
+            "video": video,
             "audio": False,
         },
         video_frame_callback=callback,
