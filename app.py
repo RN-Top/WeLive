@@ -1950,8 +1950,24 @@ def ytdlp_cmd():
     return cmd
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def resolve_link(url):
+RESOLVE_WAIT = 45
+
+
+def _quiet_wait(proc, limit, beat):
+    """Wait for a process, checking in every
+    second so the app stays responsive."""
+    t0 = time.time()
+    while proc.poll() is None:
+        waited = time.time() - t0
+        if waited > limit:
+            return False
+        if beat:
+            beat(int(waited))
+        time.sleep(1)
+    return True
+
+
+def resolve_link(url, beat=None):
     """What kind of link is this?
 
     Returns (kind, title, is_live).
@@ -1965,33 +1981,67 @@ def resolve_link(url):
         return "direct", url, False
     if low.endswith(IMAGE_EXT):
         return "image", url, False
+    cache = st.session_state.setdefault(
+        "wl_links", {}
+    )
+    hit = cache.get(url)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
     cmd = ytdlp_cmd() + [
         "-J", "-f", YT_FORMAT, url,
     ]
-    res = subprocess.run(
-        cmd, capture_output=True, text=True,
-        timeout=90,
+    out = tempfile.TemporaryFile()
+    err = tempfile.TemporaryFile()
+    proc = subprocess.Popen(
+        cmd, stdout=out, stderr=err,
+        start_new_session=True,
     )
-    if res.returncode != 0:
-        err = res.stderr.strip().splitlines()
-        raise ValueError(err[-1] if err else
-                         "No playable video found.")
-    info = json.loads(res.stdout)
+    try:
+        if not _quiet_wait(proc, RESOLVE_WAIT, beat):
+            raise TimeoutError(
+                f"No answer from the site after "
+                f"{RESOLVE_WAIT}s."
+            )
+        out.seek(0)
+        err.seek(0)
+        text = out.read().decode(errors="ignore")
+        msg = err.read().decode(errors="ignore")
+        if proc.returncode != 0 or not text:
+            lines = [x for x in msg.splitlines()
+                     if "ERROR" in x] or \
+                msg.strip().splitlines()
+            raise ValueError(
+                lines[-1] if lines
+                else "No playable video found."
+            )
+        info = json.loads(text)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError,
+                    PermissionError):
+                pass
+            proc.wait()
+        out.close()
+        err.close()
     title = info.get("title") or url
     live = bool(info.get("is_live"))
     if live:
         title = "LIVE: " + title
-    return "page", title, live
+    result = ("page", title, live)
+    cache[url] = (time.time(), result)
+    return result
 
 
-FIRST_WAIT = 60
-FREEZE_S = 25
+FIRST_WAIT = 40
+FREEZE_S = 15
 
 
 class Source:
     """An open video, direct or through yt-dlp."""
 
-    def __init__(self, url, kind):
+    def __init__(self, url, kind, beat=None):
         self.proc = None
         self.log = None
         self.container = None
@@ -2017,15 +2067,25 @@ class Source:
         )
         # Wait for the first bytes, but not
         # forever: give up with a reason.
-        ready, _, _ = select.select(
-            [self.proc.stdout], [], [], FIRST_WAIT
-        )
+        ready = False
+        t0 = time.time()
+        while time.time() - t0 < FIRST_WAIT:
+            got, _, _ = select.select(
+                [self.proc.stdout], [], [], 1.0
+            )
+            if got:
+                ready = True
+                break
+            if self.proc.poll() is not None:
+                break
+            if beat:
+                beat(int(time.time() - t0))
         if not ready:
             why = self.error_text()
             self.close()
             raise TimeoutError(
-                "No video arrived after "
-                f"{FIRST_WAIT}s. {why}".strip()
+                "No video arrived. "
+                f"{why}".strip()
             )
         # Reading the format can stall too,
         # so it gets its own time limit.
@@ -2232,12 +2292,17 @@ def run_link(url, kind, live, proc, record, path):
             err = ""
             shown = 0
             try:
-                status.caption(
-                    "CONNECTING TO THE VIDEO"
-                    + (f" (TRY {attempt + 1})"
+                tag = (f" (TRY {attempt + 1} OF {tries})"
                        if attempt else "")
-                )
-                src = Source(url, kind)
+
+                def beat(sec, tag=tag):
+                    status.caption(
+                        f"CONNECTING TO THE VIDEO{tag}"
+                        f"  ·  {sec}S"
+                    )
+
+                beat(0)
+                src = Source(url, kind, beat)
                 status.caption("READING FACES")
                 shown = player.play(src)
                 status.empty()
@@ -2296,14 +2361,44 @@ def page_browser():
         show_recording(path)
         return
     url = url.strip()
+    gate = stream_gate()
+    if not gate.acquire(timeout=3):
+        st.warning("ANOTHER STREAM IS ALREADY PLAYING "
+                   "ON THIS APP. TURN OFF PLAY THERE, "
+                   "OR WAIT A FEW SECONDS AND TRY "
+                   "AGAIN.")
+        return
     try:
-        with st.spinner("FINDING THE VIDEO "
-                        "(CAN TAKE 30 SECONDS)"):
-            kind, title, live = resolve_link(url)
+        _browse(url, cfg, glasses, record, path)
+    finally:
+        gate.release()
+
+
+@st.cache_resource
+def stream_gate():
+    """One stream at a time for the whole
+    app, so tries can't pile up and jam
+    the server."""
+    return threading.Semaphore(1)
+
+
+def _browse(url, cfg, glasses, record, path):
+    finding = st.empty()
+
+    def beat(sec):
+        finding.caption(
+            f"FINDING THE VIDEO  ·  {sec}S"
+        )
+
+    try:
+        beat(0)
+        kind, title, live = resolve_link(url, beat)
     except Exception as e:
+        finding.empty()
         st.error("CAN'T OPEN THAT LINK. "
                  f"{str(e)[:200]}")
         return
+    finding.empty()
     st.markdown(f"**{title}**")
     mpath = model_path()
     if kind == "image":
