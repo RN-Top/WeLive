@@ -2010,12 +2010,22 @@ class Source:
         )
 
     def error_text(self):
+        """yt-dlp's own error, if it had one."""
         if self.log is None:
             return ""
+        if self.proc is not None:
+            # Give it a moment to write why.
+            try:
+                self.proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                pass
         self.log.seek(0)
         lines = self.log.read().decode(
             errors="ignore"
         ).strip().splitlines()
+        errs = [x for x in lines if "ERROR" in x]
+        if errs:
+            return errs[-1]
         return lines[-1] if lines else ""
 
     def close(self):
@@ -2155,8 +2165,9 @@ def run_link(url, kind, live, proc, record, path):
                 err = str(e)
             finally:
                 if src is not None:
-                    detail = src.error_text()
-                    err = detail or err
+                    if not shown:
+                        detail = src.error_text()
+                        err = detail or err
                     src.close()
             if not live and shown:
                 st.markdown("### END OF VIDEO")
