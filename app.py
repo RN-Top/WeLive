@@ -6,6 +6,8 @@ packages.txt, .streamlit/config.toml
 """
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1982,12 +1984,17 @@ def resolve_link(url):
     return "page", title, live
 
 
+FIRST_WAIT = 60
+FREEZE_S = 25
+
+
 class Source:
     """An open video, direct or through yt-dlp."""
 
     def __init__(self, url, kind):
         self.proc = None
         self.log = None
+        self.container = None
         if kind == "direct":
             self.container = av.open(
                 url, timeout=20,
@@ -2001,13 +2008,39 @@ class Source:
             "-q", "-f", YT_FORMAT,
             "--hls-use-mpegts", "-o", "-", url,
         ]
+        # Own process group, so stopping it
+        # also stops the FFmpeg it starts.
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE,
             stderr=self.log,
+            start_new_session=True,
         )
-        self.container = av.open(
-            self.proc.stdout, timeout=30
+        # Wait for the first bytes, but not
+        # forever: give up with a reason.
+        ready, _, _ = select.select(
+            [self.proc.stdout], [], [], FIRST_WAIT
         )
+        if not ready:
+            why = self.error_text()
+            self.close()
+            raise TimeoutError(
+                "No video arrived after "
+                f"{FIRST_WAIT}s. {why}".strip()
+            )
+        # Reading the format can stall too,
+        # so it gets its own time limit.
+        timer = threading.Timer(FIRST_WAIT, self.kill)
+        timer.start()
+        try:
+            self.container = av.open(
+                self.proc.stdout, timeout=30,
+                options={
+                    "probesize": "2000000",
+                    "analyzeduration": "4000000",
+                },
+            )
+        finally:
+            timer.cancel()
 
     def error_text(self):
         """yt-dlp's own error, if it had one."""
@@ -2016,7 +2049,7 @@ class Source:
         if self.proc is not None:
             # Give it a moment to write why.
             try:
-                self.proc.wait(timeout=8)
+                self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 pass
         self.log.seek(0)
@@ -2028,14 +2061,27 @@ class Source:
             return errs[-1]
         return lines[-1] if lines else ""
 
-    def close(self):
+    def kill(self):
+        """Stop yt-dlp and everything it runs."""
+        if self.proc is None:
+            return
         try:
-            self.container.close()
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def close(self):
+        self.kill()
+        try:
+            if self.container is not None:
+                self.container.close()
         except Exception:
             pass
         if self.proc is not None:
-            self.proc.kill()
-            self.proc.wait()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         if self.log is not None:
             self.log.close()
 
@@ -2089,9 +2135,34 @@ class Player:
         self.clock = 0.0
         self.seen = 0
         self.skipped = 0
+        self.frozen = False
+        self.last_frame = time.time()
+
+    def _watchdog(self, src, done):
+        """Kill a feed that freezes mid-stream,
+        so the player can reconnect."""
+        while not done.wait(2):
+            if time.time() - self.last_frame > FREEZE_S:
+                self.frozen = True
+                src.kill()
+                return
 
     def play(self, src):
         """Returns how many frames it showed."""
+        self.last_frame = time.time()
+        self.frozen = False
+        done = threading.Event()
+        dog = threading.Thread(
+            target=self._watchdog, args=(src, done),
+            daemon=True,
+        )
+        dog.start()
+        try:
+            return self._play(src)
+        finally:
+            done.set()
+
+    def _play(self, src):
         c = src.container
         vs = c.streams.video[0]
         vs.thread_type = "AUTO"
@@ -2103,6 +2174,7 @@ class Player:
         first = None
         shown = 0
         for n, frame in enumerate(c.decode(vs)):
+            self.last_frame = time.time()
             if frame.pts is not None and vs.time_base:
                 vt = float(frame.pts * vs.time_base)
             else:
@@ -2151,6 +2223,7 @@ class Player:
 
 def run_link(url, kind, live, proc, record, path):
     """Play a link, reconnecting live feeds."""
+    status = st.empty()
     player = Player(proc, record, path)
     tries = 3 if live else 1
     try:
@@ -2159,9 +2232,17 @@ def run_link(url, kind, live, proc, record, path):
             err = ""
             shown = 0
             try:
+                status.caption(
+                    "CONNECTING TO THE VIDEO"
+                    + (f" (TRY {attempt + 1})"
+                       if attempt else "")
+                )
                 src = Source(url, kind)
+                status.caption("READING FACES")
                 shown = player.play(src)
-            except (av.error.FFmpegError, OSError) as e:
+                status.empty()
+            except (av.error.FFmpegError, OSError,
+                    TimeoutError) as e:
                 err = str(e)
             finally:
                 if src is not None:
@@ -2169,9 +2250,11 @@ def run_link(url, kind, live, proc, record, path):
                         detail = src.error_text()
                         err = detail or err
                     src.close()
-            if not live and shown:
+            if not live and shown and not player.frozen:
                 st.markdown("### END OF VIDEO")
                 return
+            if player.frozen and not err:
+                err = "The feed froze."
             if attempt < tries - 1:
                 st.toast("FEED DROPPED. RECONNECTING.")
                 time.sleep(2)
@@ -2214,7 +2297,8 @@ def page_browser():
         return
     url = url.strip()
     try:
-        with st.spinner("FINDING THE VIDEO"):
+        with st.spinner("FINDING THE VIDEO "
+                        "(CAN TAKE 30 SECONDS)"):
             kind, title, live = resolve_link(url)
     except Exception as e:
         st.error("CAN'T OPEN THAT LINK. "
