@@ -4,9 +4,9 @@ Paste this whole file as app.py.
 Also needs: requirements.txt,
 packages.txt, .streamlit/config.toml
 """
+import io
 import json
 import os
-import select
 import signal
 import subprocess
 import sys
@@ -171,7 +171,9 @@ MODEL_URL = (
     "face_landmarker/float16/1/"
     "face_landmarker.task"
 )
-MODEL_PATH = "/tmp/face_landmarker.task"
+MODEL_PATH = os.path.join(
+    tempfile.gettempdir(), "face_landmarker.task"
+)
 
 
 @st.cache_resource
@@ -2939,6 +2941,61 @@ def ytdlp_cmd():
 
 
 RESOLVE_WAIT = 45
+IS_WINDOWS = os.name == "nt"
+
+
+def group_kwargs():
+    """Start a process in its own group, so
+    stopping it also stops what it starts."""
+    if IS_WINDOWS:
+        return {"creationflags":
+                subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def kill_tree(proc):
+    """Stop a process and everything it ran
+    (works on Linux, Mac and Windows)."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if IS_WINDOWS:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID",
+                 str(proc.pid)],
+                capture_output=True, timeout=10,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+class PeekedPipe(io.RawIOBase):
+    """A pipe whose first bytes were already
+    read while waiting (Windows can't wait on
+    pipes any other way)."""
+
+    def __init__(self, first, pipe):
+        self.first = first
+        self.pipe = pipe
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if self.first:
+            n = min(len(b), len(self.first))
+            b[:n] = self.first[:n]
+            self.first = self.first[n:]
+            return n
+        data = self.pipe.read1(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
 
 
 def _quiet_wait(proc, limit, beat):
@@ -2987,7 +3044,7 @@ def resolve_link(url, beat=None):
     err = tempfile.TemporaryFile()
     proc = subprocess.Popen(
         cmd, stdout=out, stderr=err,
-        start_new_session=True,
+        **group_kwargs(),
     )
     try:
         if not _quiet_wait(proc, RESOLVE_WAIT, beat):
@@ -3018,11 +3075,7 @@ def resolve_link(url, beat=None):
             f.write(text)
     finally:
         if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError,
-                    PermissionError):
-                pass
+            kill_tree(proc)
             proc.wait()
         out.close()
         err.close()
@@ -3068,24 +3121,34 @@ class Source:
         # also stops the FFmpeg it starts.
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE,
-            stderr=self.log,
-            start_new_session=True,
+            stderr=self.log, **group_kwargs(),
         )
         # Wait for the first bytes, but not
-        # forever: give up with a reason.
-        ready = False
+        # forever: give up with a reason. A
+        # helper thread reads them, which works
+        # on every system.
+        got = {}
+
+        def first_read():
+            try:
+                got["data"] = self.proc.stdout.read1(
+                    65536
+                )
+            except Exception:
+                got["data"] = b""
+
+        reader = threading.Thread(
+            target=first_read, daemon=True
+        )
+        reader.start()
         t0 = time.time()
         while time.time() - t0 < FIRST_WAIT:
-            got, _, _ = select.select(
-                [self.proc.stdout], [], [], 1.0
-            )
-            if got:
-                ready = True
-                break
-            if self.proc.poll() is not None:
+            reader.join(1.0)
+            if not reader.is_alive():
                 break
             if beat:
                 beat(int(time.time() - t0))
+        ready = bool(got.get("data"))
         if not ready:
             why = self.error_text()
             self.close()
@@ -3098,8 +3161,11 @@ class Source:
         timer = threading.Timer(FIRST_WAIT, self.kill)
         timer.start()
         try:
+            pipe = io.BufferedReader(
+                PeekedPipe(got["data"], self.proc.stdout)
+            )
             self.container = av.open(
-                self.proc.stdout, timeout=30,
+                pipe, timeout=30,
                 options={
                     "probesize": "2000000",
                     "analyzeduration": "4000000",
@@ -3129,12 +3195,7 @@ class Source:
 
     def kill(self):
         """Stop yt-dlp and everything it runs."""
-        if self.proc is None:
-            return
-        try:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        kill_tree(self.proc)
 
     def close(self):
         self.kill()
@@ -3555,7 +3616,7 @@ def _sound_source(url, kind, info, state):
     log = tempfile.TemporaryFile()
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=log,
-        start_new_session=True,
+        **group_kwargs(),
     )
     state["proc"] = proc
     state["log"] = log
@@ -3587,10 +3648,7 @@ def _sound_stop(state):
     """Stop yt-dlp and the FFmpeg it runs."""
     proc = state.pop("proc", None)
     if proc is not None and proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        kill_tree(proc)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
