@@ -6,5 +6,6 @@ plotly
 imageio
 imageio-ffmpeg
 streamlit-webrtc
+aiortc
 av
 twilio

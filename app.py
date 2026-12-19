@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 
 import av
 import cv2
@@ -18,6 +19,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from aiortc.contrib.media import MediaRecorder
 from mediapipe.tasks import python as mpp
 from mediapipe.tasks.python import vision
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
@@ -1049,6 +1051,42 @@ def page_upload():
 
 
 # ==============================
+# RECORDINGS
+# ==============================
+
+def rec_path(key):
+    """One temp file per session and mode."""
+    k = f"wl_rec_{key}"
+    if k not in st.session_state:
+        name = f"welive_{uuid.uuid4().hex}.mp4"
+        st.session_state[k] = os.path.join(
+            tempfile.gettempdir(), name
+        )
+    return st.session_state[k]
+
+
+def show_recording(path):
+    """Play, download or delete a recording."""
+    if not os.path.exists(path):
+        return
+    if os.path.getsize(path) < 1000:
+        return
+    st.markdown("### YOUR RECORDING")
+    with open(path, "rb") as f:
+        data = f.read()
+    st.video(data)
+    c1, c2 = st.columns(2)
+    c1.download_button(
+        "DOWNLOAD RECORDING", data,
+        file_name="we_live_recording.mp4",
+        mime="video/mp4",
+    )
+    if c2.button("DELETE RECORDING"):
+        os.remove(path)
+        st.rerun()
+
+
+# ==============================
 # PAGE: PHONE CAMERA
 # ==============================
 
@@ -1075,6 +1113,15 @@ def page_phone():
     proc.set_cfg(cfg, glasses)
     if st.button("RESET BASELINE"):
         proc.reset()
+    record = st.toggle(
+        "RECORD", value=False,
+        help="Records the video with the "
+             "overlay. Turn on before START.",
+    )
+    path = rec_path("phone")
+
+    def recorder():
+        return MediaRecorder(path, format="mp4")
 
     def callback(frame):
         img = frame.to_ndarray(format="bgr24")
@@ -1098,8 +1145,8 @@ def page_phone():
         note("No relay server set. If the video "
              "never connects, add Twilio keys "
              "to Streamlit secrets.")
-    webrtc_streamer(
-        key=f"we-live-{mode}",
+    ctx = webrtc_streamer(
+        key=f"we-live-{mode}-{int(record)}",
         mode=WebRtcMode.SENDRECV,
         rtc_configuration=config,
         media_stream_constraints={
@@ -1108,7 +1155,15 @@ def page_phone():
         },
         video_frame_callback=callback,
         async_processing=True,
+        out_recorder_factory=(
+            recorder if record else None
+        ),
     )
+    if record:
+        note("Recording while live. Tap STOP to "
+             "finish, then download below.")
+    if not ctx.state.playing:
+        show_recording(path)
 
 
 # ==============================
@@ -1129,9 +1184,12 @@ def page_glasses():
         "The people I am looking at agreed to "
         "be analyzed."
     )
+    record = st.toggle("RECORD", value=False)
     running = st.toggle("RUN", value=False,
                         disabled=not consent)
+    path = rec_path("glasses")
     if not running:
+        show_recording(path)
         return
     mpath = model_path()
     if "wl_glasses" not in st.session_state:
@@ -1147,22 +1205,36 @@ def page_glasses():
         return
     view = st.empty()
     misses = 0
-    # Turning RUN off reruns the app,
-    # which stops this loop.
-    while True:
-        ok, bgr = cap.read()
-        if not ok:
-            misses += 1
-            if misses > 100:
-                st.error("STREAM LOST.")
-                break
-            time.sleep(0.05)
-            continue
-        misses = 0
-        out = proc.process(bgr)
-        view.image(out, channels="BGR",
-                   use_container_width=True)
-    cap.release()
+    writer = None
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    if fps > 120:
+        fps = 30
+    try:
+        # Turning RUN off reruns the app,
+        # which stops this loop.
+        while True:
+            ok, bgr = cap.read()
+            if not ok:
+                misses += 1
+                if misses > 100:
+                    st.error("STREAM LOST.")
+                    break
+                time.sleep(0.05)
+                continue
+            misses = 0
+            out = proc.process(bgr)
+            if record:
+                if writer is None:
+                    writer = make_writer(path, fps)
+                writer.append_data(cv2.cvtColor(
+                    out, cv2.COLOR_BGR2RGB
+                ))
+            view.image(out, channels="BGR",
+                       use_container_width=True)
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.close()
 
 
 # ==============================
