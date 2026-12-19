@@ -3191,7 +3191,9 @@ class Player:
     clock carries on across reconnects.
     """
 
-    def __init__(self, proc, record, path):
+    def __init__(self, proc, record, path,
+                 keep=None):
+        self.keep = keep
         self.proc = proc
         self.record = record
         self.path = path
@@ -3241,6 +3243,8 @@ class Player:
         first = None
         shown = 0
         for n, frame in enumerate(c.decode(vs)):
+            if self.keep and n % 10 == 0:
+                self.keep()
             self.last_frame = time.time()
             if frame.pts is not None and vs.time_base:
                 vt = float(frame.pts * vs.time_base)
@@ -3297,10 +3301,10 @@ class Player:
 
 
 def run_link(url, kind, live, proc, record, path,
-             info=None):
+             info=None, keep=None):
     """Play a link, reconnecting live feeds."""
     status = st.empty()
-    player = Player(proc, record, path)
+    player = Player(proc, record, path, keep)
     tries = 3 if live else 1
     try:
         for attempt in range(tries):
@@ -3312,6 +3316,8 @@ def run_link(url, kind, live, proc, record, path,
                        if attempt else "")
 
                 def beat(sec, tag=tag):
+                    if keep:
+                        keep()
                     status.caption(
                         f"CONNECTING TO THE VIDEO{tag}"
                         f"  ·  {sec}S"
@@ -3395,24 +3401,89 @@ def page_browser():
                 sound=True)
         return
     gate = stream_gate()
-    if not gate.acquire(timeout=3):
-        st.warning("ANOTHER STREAM IS ALREADY PLAYING "
-                   "ON THIS APP. TURN OFF PLAY THERE, "
-                   "OR WAIT A FEW SECONDS AND TRY "
-                   "AGAIN.")
+    token = gate.take(session_id())
+    if token is None:
+        st.warning("SOMEONE ELSE IS STREAMING ON "
+                   "THIS APP RIGHT NOW. TRY AGAIN "
+                   "IN ABOUT 20 SECONDS.")
         return
+
+    def keep():
+        if not gate.keep(token):
+            raise Superseded()
+
     try:
-        _browse(url, cfg, glasses, record, path)
+        _browse(url, cfg, glasses, record, path,
+                keep=keep)
+    except Superseded:
+        pass
     finally:
-        gate.release()
+        gate.release(token)
+
+
+class Superseded(Exception):
+    """A newer Play took over this stream."""
+
+
+class StreamGate:
+    """One silent-player stream at a time.
+
+    Your own new Play takes over from your
+    old stream at once. A stream that stops
+    checking in for 20 s is let go, so a
+    stuck leftover can never block the app.
+    """
+
+    STALE = 20
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.owner = None
+        self.beat = 0.0
+        self.token = 0
+
+    def take(self, sid):
+        with self.lock:
+            now = time.time()
+            if (self.owner is None
+                    or self.owner == sid
+                    or now - self.beat > self.STALE):
+                self.token += 1
+                self.owner = sid
+                self.beat = now
+                return self.token
+            return None
+
+    def keep(self, token):
+        """Still ours? Also counts as a check-in."""
+        with self.lock:
+            if token != self.token:
+                return False
+            self.beat = time.time()
+            return True
+
+    def release(self, token):
+        with self.lock:
+            if token == self.token:
+                self.owner = None
 
 
 @st.cache_resource
 def stream_gate():
-    """One stream at a time for the whole
-    app, so tries can't pile up and jam
-    the server."""
-    return threading.Semaphore(1)
+    return StreamGate()
+
+
+def session_id():
+    try:
+        from streamlit.runtime.scriptrunner import (
+            get_script_run_ctx,
+        )
+
+        return get_script_run_ctx().session_id
+    except Exception:
+        return st.session_state.setdefault(
+            "wl_sid", uuid.uuid4().hex
+        )
 
 
 # Picture AND sound together, so the
@@ -3590,10 +3661,12 @@ def _sound_play(url, kind, live, info, proc,
 
 
 def _browse(url, cfg, glasses, record, path,
-            sound=False):
+            sound=False, keep=None):
     finding = st.empty()
 
     def beat(sec):
+        if keep:
+            keep()
         finding.caption(
             f"FINDING THE VIDEO  ·  {sec}S"
         )
@@ -3653,7 +3726,7 @@ def _browse(url, cfg, glasses, record, path,
                     record, path)
     else:
         run_link(url, kind, live, proc, record,
-                 path, info)
+                 path, info, keep)
 
 
 # ==============================
