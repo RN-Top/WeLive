@@ -3012,7 +3012,7 @@ def _quiet_wait(proc, limit, beat):
     return True
 
 
-def resolve_link(url, beat=None):
+def resolve_link(url, beat=None, fmt=None):
     """What kind of link is this?
 
     Returns (kind, title, is_live, info_path).
@@ -3029,7 +3029,9 @@ def resolve_link(url, beat=None):
     cache = st.session_state.setdefault(
         "wl_links_v2", {}
     )
-    hit = cache.get(url)
+    fmt = fmt or YT_FORMAT
+    key = f"{fmt}|{url}"
+    hit = cache.get(key)
     try:
         if (time.time() - hit[0] < 600
                 and len(hit[1]) == 4
@@ -3038,7 +3040,7 @@ def resolve_link(url, beat=None):
     except (TypeError, IndexError):
         pass
     cmd = ytdlp_cmd() + [
-        "-J", "-f", YT_FORMAT, url,
+        "-J", "-f", fmt, url,
     ]
     out = tempfile.TemporaryFile()
     err = tempfile.TemporaryFile()
@@ -3084,7 +3086,7 @@ def resolve_link(url, beat=None):
     if live:
         title = "LIVE: " + title
     result = ("page", title, live, info_path)
-    cache[url] = (time.time(), result)
+    cache[key] = (time.time(), result)
     return result
 
 
@@ -3106,6 +3108,20 @@ class Source:
                 options={"rw_timeout": "20000000"},
             )
             return
+        # Fast path: open the video's own web
+        # address, found by the lookup.
+        found = direct_url(info)
+        if found:
+            if beat:
+                beat(0)
+            try:
+                self.container = av.open(
+                    found[0], timeout=20,
+                    options=_header_opts(found[1]),
+                )
+                return
+            except Exception:
+                self.container = None
         # yt-dlp downloads the stream and
         # pipes it to us as it arrives.
         self.log = tempfile.TemporaryFile()
@@ -3593,12 +3609,7 @@ def _sound_source(url, kind, info, state):
     direct = _direct_with_sound(info)
     if direct:
         stream, headers = direct
-        opts = {"rw_timeout": "20000000"}
-        if headers:
-            opts["headers"] = "".join(
-                f"{k}: {v}\r\n"
-                for k, v in headers.items()
-            )
+        opts = _header_opts(headers)
         try:
             return MediaPlayer(
                 stream, timeout=20, options=opts
@@ -3623,9 +3634,14 @@ def _sound_source(url, kind, info, state):
     return MediaPlayer(proc.stdout, timeout=60)
 
 
-def _direct_with_sound(info):
-    """(url, headers) from the saved lookup,
-    if it has picture and sound together."""
+def direct_url(info, need_sound=False):
+    """(url, headers) from the saved lookup.
+
+    The player opens this web address itself
+    and can jump to the parts it needs, so a
+    long video starts at once instead of
+    being piped from the start.
+    """
     if not info or not os.path.exists(info):
         return None
     try:
@@ -3636,12 +3652,29 @@ def _direct_with_sound(info):
     if data.get("requested_formats"):
         return None
     url = data.get("url")
-    a = data.get("acodec")
-    v = data.get("vcodec")
-    if not url or a in (None, "none") or \
-            v in (None, "none"):
+    if not url:
+        return None
+    if data.get("vcodec") == "none":
+        return None
+    if need_sound and data.get("acodec") == "none":
         return None
     return url, dict(data.get("http_headers") or {})
+
+
+def _direct_with_sound(info):
+    return direct_url(info, need_sound=True)
+
+
+def _header_opts(headers):
+    opts = {"rw_timeout": "20000000",
+            "reconnect": "1",
+            "reconnect_streamed": "1",
+            "reconnect_delay_max": "5"}
+    if headers:
+        opts["headers"] = "".join(
+            f"{k}: {v}\r\n" for k, v in headers.items()
+        )
+    return opts
 
 
 def _sound_stop(state):
@@ -3745,7 +3778,8 @@ def _browse(url, cfg, glasses, record, path,
     try:
         beat(0)
         kind, title, live, info = resolve_link(
-            url, beat
+            url, beat,
+            SOUND_FORMAT if sound else YT_FORMAT,
         )
     except Exception as e:
         finding.empty()
