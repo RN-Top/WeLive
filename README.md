@@ -71,17 +71,25 @@ files** instead.
 - **About**: how it works and its
   limits.
 
-## Live camera: relay server
+## Live video: free relay server
 
-If the live video never connects, add
-a free Twilio account's keys in
-Streamlit Cloud > app > Settings >
-Secrets:
+If the live video (camera or Browser with
+SOUND) never connects, add a free Hugging
+Face token:
+
+1. Free account at huggingface.co
+2. Settings > Access Tokens > Create new
+   token (type: Read)
+3. Streamlit app > Settings > Secrets:
 
 ```
-TWILIO_ACCOUNT_SID = "your sid"
-TWILIO_AUTH_TOKEN = "your token"
+HF_TOKEN = "hf_your_token"
 ```
+
+Cloudflare or Twilio TURN keys work too
+(CLOUDFLARE_TURN_KEY_ID +
+CLOUDFLARE_TURN_KEY_API_TOKEN, or
+TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN).
 
 ## Glasses stream on a laptop
 

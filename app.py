@@ -2306,26 +2306,60 @@ class LiveProcessor:
 # RTC
 # ==============================
 
-STUN = [{"urls": ["stun:stun.l.google.com:19302"]}]
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def _twilio_servers(sid, token):
-    from twilio.rest import Client
-
-    tok = Client(sid, token).tokens.create()
-    return tok.ice_servers
+RELAY_KEYS = (
+    "HF_TOKEN",
+    "CLOUDFLARE_TURN_KEY_ID",
+    "CLOUDFLARE_TURN_KEY_API_TOKEN",
+    "TWILIO_ACCOUNT_SID",
+    "TWILIO_AUTH_TOKEN",
+)
 
 
 def rtc_config():
-    """Twilio relay if set up, else STUN only."""
-    try:
-        sid = st.secrets["TWILIO_ACCOUNT_SID"]
-        token = st.secrets["TWILIO_AUTH_TOKEN"]
-        servers = _twilio_servers(sid, token)
-        return {"iceServers": servers}, True
-    except Exception:
-        return {"iceServers": STUN}, False
+    """Let the streaming tool pick a relay.
+
+    It uses a free Hugging Face relay if
+    HF_TOKEN is in the app's secrets (or
+    Cloudflare / Twilio keys), else a plain
+    connection. Returns (config, has_relay).
+    """
+    for k in RELAY_KEYS:
+        if not os.environ.get(k):
+            try:
+                os.environ[k] = str(st.secrets[k])
+            except Exception:
+                pass
+    relay = bool(
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("CLOUDFLARE_TURN_KEY_ID")
+        or os.environ.get("TWILIO_ACCOUNT_SID")
+    )
+    return None, relay
+
+
+def relay_help(relay):
+    """Small help box instead of a warning."""
+    label = ("RELAY ON" if relay
+             else "VIDEO WON'T CONNECT?")
+    with st.expander(label):
+        if relay:
+            st.markdown("A relay server is set up, "
+                        "so the video can connect "
+                        "from any network.")
+            return
+        st.markdown(
+            "Some networks block the direct video "
+            "connection. A free relay fixes it:\n\n"
+            "1. Make a free account at "
+            "huggingface.co\n"
+            "2. Settings → Access Tokens → "
+            "Create new token (type: Read)\n"
+            "3. Streamlit app → Settings → "
+            "Secrets, add one line:\n"
+            "   `HF_TOKEN = \"hf_your_token\"`\n"
+            "4. Save. The app restarts with "
+            "the relay on."
+        )
 
 
 # ==============================
@@ -2831,10 +2865,7 @@ def page_live():
     note("After switching camera, tap START "
          "again.")
     config, relay = rtc_config()
-    if not relay:
-        note("No relay server set. If the video "
-             "never connects, add Twilio keys "
-             "to Streamlit secrets.")
+    relay_help(relay)
     slug = cam.replace(" ", "-").lower()
     ctx = webrtc_streamer(
         key=f"we-live-{slug}-{int(record)}",
@@ -3470,10 +3501,7 @@ def _sound_play(url, kind, live, info, proc,
         return MediaRecorder(path, format="mp4")
 
     config, relay = rtc_config()
-    if not relay:
-        note("No relay server set. If the video "
-             "never connects, add Twilio keys "
-             "to Streamlit secrets.")
+    relay_help(relay)
     note("Tap the speaker on the video if it's "
          "muted. It can take up to a minute to "
          "start.")
