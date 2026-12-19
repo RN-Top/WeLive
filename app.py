@@ -1468,13 +1468,20 @@ class LiveProcessor:
         self.last_ms = ms
         return ms
 
-    def process(self, bgr):
+    def process(self, bgr, video_ms=None):
+        """video_ms: the video's own clock,
+        when playing a file or stream."""
         with self.lock:
             bgr = fit(bgr, self.cfg["detail"])
             if self.cfg["boost"]:
                 bgr = boost(bgr)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            ms = self._stamp()
+            if video_ms is None:
+                ms = self._stamp()
+            else:
+                ms = max(int(video_ms),
+                         self.last_ms + 1)
+                self.last_ms = ms
             t = ms / 1000.0
             found = self.finder.find(rgb, ms)
             cents = [f[0].mean(axis=0) for f in found]
@@ -1644,8 +1651,8 @@ def page_home():
                 "your glasses.")
     c2.markdown("### LIVE CAMERA\nComputer "
                 "webcam or phone camera.")
-    c3.markdown("### GLASSES STREAM\nLive "
-                "from the glasses. Laptop.")
+    c3.markdown("### BROWSER\nAny link: live "
+                "news, debates, YouTube.")
     note("These are facial movement flags. "
          "They do not detect lies.")
 
@@ -1715,11 +1722,11 @@ def show_results(res, cfg):
                     "who": "PERSON / ACTION UNIT"},
         )
         st.plotly_chart(style_fig(fig),
-                        use_container_width=True)
+                        width="stretch")
         st.markdown("### FLAGS")
         show = df[["start_s", "person", "au",
                    "dur_ms", "peak_z"]]
-        st.dataframe(show, use_container_width=True,
+        st.dataframe(show, width="stretch",
                      hide_index=True)
         st.download_button(
             "DOWNLOAD CSV",
@@ -1745,7 +1752,7 @@ def show_results(res, cfg):
                    line_color="#ffffff")
     fig2 = style_fig(fig2)
     fig2.update_traces(line_color="#ffffff")
-    st.plotly_chart(fig2, use_container_width=True)
+    st.plotly_chart(fig2, width="stretch")
 
 
 def page_upload():
@@ -1900,6 +1907,214 @@ def page_live():
 
 
 # ==============================
+# PAGE: BROWSER
+# ==============================
+
+VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v",
+             ".mkv", ".m3u8", ".ts")
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
+UA = ("Mozilla/5.0 (X11; Linux x86_64) "
+      "AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/124.0 Safari/537.36")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def resolve_link(url):
+    """Turn a page link into a video stream.
+
+    Direct video and image links pass
+    straight through. Other pages (YouTube,
+    news sites, social video) go through
+    yt-dlp, which finds the stream inside.
+    Returns (kind, stream_url, headers, title).
+    """
+    low = url.lower().split("?")[0]
+    if url.startswith(("rtmp://", "rtsp://")):
+        return "video", url, {}, url
+    if low.endswith(VIDEO_EXT):
+        return "video", url, {}, url
+    if low.endswith(IMAGE_EXT):
+        return "image", url, {}, url
+    import yt_dlp
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": (
+            "best[height<=720][vcodec!=none]"
+            "/best[vcodec!=none]/best"
+        ),
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("entries"):
+        info = info["entries"][0]
+    stream = info.get("url")
+    if not stream:
+        raise ValueError("No playable video found.")
+    headers = dict(info.get("http_headers") or {})
+    title = info.get("title") or url
+    if info.get("is_live"):
+        title = "LIVE: " + title
+    return "video", stream, headers, title
+
+
+def open_stream(stream, headers):
+    """Open a network video with PyAV."""
+    opts = {"rw_timeout": "15000000"}
+    if headers:
+        opts["headers"] = "".join(
+            f"{k}: {v}\r\n" for k, v in headers.items()
+        )
+    return av.open(stream, options=opts, timeout=20)
+
+
+def fetch_image(url):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": UA}
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        raw = np.frombuffer(r.read(), np.uint8)
+    img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError("That link is not an image.")
+    return img
+
+
+def show_image(url, cfg, glasses, mpath):
+    """One still image through the lens."""
+    bgr = fit(fetch_image(url), cfg["detail"])
+    if cfg["boost"]:
+        bgr = boost(bgr)
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    # Stills get the deepest face search.
+    finder = FaceFinder(mpath, cfg["faces"], 3)
+    found = finder.find(rgb, 0)
+    finder.close()
+    people = [
+        {"id": i + 1, "pts": pts}
+        for i, (pts, _) in enumerate(found)
+    ]
+    out = draw_room(bgr, people, glasses)
+    st.image(out, channels="BGR",
+             width="stretch")
+
+
+def play_video(stream, headers, proc, record, path):
+    """Play a stream live through the lens.
+
+    Keeps pace with the video. If reading
+    falls behind, it skips frames to stay
+    live instead of drifting late.
+    """
+    view = st.empty()
+    info = st.empty()
+    writer = None
+    container = open_stream(stream, headers)
+    try:
+        vs = container.streams.video[0]
+        vs.thread_type = "AUTO"
+        fps = float(vs.average_rate or 30)
+        if fps <= 0 or fps > 120:
+            fps = 30.0
+        t_wall = time.time()
+        first = None
+        shown = skipped = 0
+        for n, frame in enumerate(container.decode(vs)):
+            if frame.pts is not None and vs.time_base:
+                vt = float(frame.pts * vs.time_base)
+            else:
+                vt = n / fps
+            if first is None:
+                first = vt
+            vt -= first
+            lag = (time.time() - t_wall) - vt
+            if lag > 0.25:
+                skipped += 1
+                continue
+            if lag < 0:
+                time.sleep(min(-lag, 0.5))
+            bgr = frame.to_ndarray(format="bgr24")
+            out = proc.process(bgr, int(vt * 1000))
+            if record:
+                if writer is None:
+                    writer = make_writer(path, fps)
+                writer.append_data(cv2.cvtColor(
+                    out, cv2.COLOR_BGR2RGB
+                ))
+            view.image(out, channels="BGR",
+                       width="stretch")
+            shown += 1
+            if shown % 30 == 0:
+                pct = 100 * skipped / max(n + 1, 1)
+                info.caption(
+                    f"{vt:.0f}S IN  ·  SKIPPED "
+                    f"{pct:.0f}% OF FRAMES TO STAY LIVE"
+                )
+        st.markdown("### END OF VIDEO")
+    finally:
+        container.close()
+        if writer is not None:
+            writer.close()
+
+
+def page_browser():
+    sign("BROWSER", "ANY LINK THROUGH THE LENS")
+    cfg, glasses = flag_settings(live=True)
+    url = st.text_input(
+        "TYPE OR PASTE A LINK",
+        placeholder="https://www.youtube.com/...",
+    )
+    note("Live news, debates, YouTube, social "
+         "video, a livestream, a video file or "
+         "an image. Some sites block servers, so "
+         "not every link will play.")
+    note("Changing a setting restarts the "
+         "video. Live feeds just pick up live.")
+    ok = st.checkbox(
+        "I'll use this on public broadcasts or "
+        "people who agreed to it."
+    )
+    record = st.toggle("RECORD", value=False)
+    running = st.toggle("PLAY", value=False,
+                        disabled=not (url and ok))
+    path = rec_path("browser")
+    if not running:
+        show_recording(path)
+        return
+    try:
+        with st.spinner("FINDING THE VIDEO"):
+            kind, stream, headers, title = \
+                resolve_link(url.strip())
+    except Exception as e:
+        st.error("CAN'T OPEN THAT LINK. "
+                 f"{str(e)[:200]}")
+        return
+    st.markdown(f"**{title}**")
+    mpath = model_path()
+    if kind == "image":
+        try:
+            show_image(stream, cfg, glasses, mpath)
+        except Exception as e:
+            st.error(f"CAN'T LOAD THAT IMAGE. {e}")
+        return
+    # Every play gets a fresh face model,
+    # because its clock must only go forward.
+    old = st.session_state.pop("wl_browser", None)
+    if old is not None:
+        old.finder.close()
+    proc = LiveProcessor(mpath, cfg)
+    proc.set_cfg(cfg, glasses, record)
+    st.session_state["wl_browser"] = proc
+    try:
+        play_video(stream, headers, proc,
+                   record, path)
+    except av.error.FFmpegError as e:
+        st.error(f"STREAM STOPPED. {str(e)[:200]}")
+
+
+# ==============================
 # PAGE: GLASSES STREAM (LAPTOP)
 # ==============================
 
@@ -1963,7 +2178,7 @@ def page_glasses():
                     out, cv2.COLOR_BGR2RGB
                 ))
             view.image(out, channels="BGR",
-                       use_container_width=True)
+                       width="stretch")
     finally:
         cap.release()
         if writer is not None:
@@ -1979,7 +2194,8 @@ def page_about():
     st.markdown("""
 ### THE PIPELINE
 1. **Frames** come from a clip, a computer
-   or phone camera, or the glasses' stream.
+   or phone camera, any web link, or the
+   glasses' stream.
 2. **Face tracking**: MediaPipe finds up to
    ten faces, each with 478 points and 52
    movement scores (blendshapes) per frame.
@@ -2023,6 +2239,7 @@ PAGES = {
     "HOME": page_home,
     "UPLOAD": page_upload,
     "LIVE CAMERA": page_live,
+    "BROWSER": page_browser,
     "GLASSES STREAM": page_glasses,
     "ABOUT": page_about,
 }

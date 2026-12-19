@@ -55,6 +55,15 @@ files** instead.
   camera or phone front camera. Live,
   with some lag. RECORD saves the video
   with the overlay for download.
+- **Browser** (works on Streamlit Cloud):
+  type or paste any link: live news,
+  TV debates, YouTube, social video, a
+  livestream, a video file or an image.
+  It plays live through the lens with
+  face reading, skipping frames if needed
+  to stay live. RECORD saves it. Some
+  sites (YouTube especially) can block
+  cloud servers, so not every link plays.
 - **Glasses stream** (laptop only):
   reads the glasses' live stream.
 - **About**: how it works and its
