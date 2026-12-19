@@ -93,8 +93,14 @@ TWILIO_AUTH_TOKEN = "your token"
 - **Low-light boost**: brightens dark
   rooms.
 
-- **Put on the glasses**: black-and-white
-  view.
+- **Lens**: how the glasses see the room.
+  CLASSIC (black and white), REVEAL (hard
+  ink, grain, scanlines), FOCUS (room goes
+  dark, faces stay lit), EDGE (outlines),
+  X-RAY (inverted), HEAT (heat-map colors)
+  or NONE (normal video).
+- **Lens strength**: blends the lens with
+  normal video.
 - **Baseline seconds**: calm stretch at
   the start used as "normal".
 - **Spike threshold**: higher means

@@ -579,19 +579,153 @@ def fit(bgr, max_w=960):
     return bgr
 
 
-def reveal(bgr):
-    """Hard black-and-white 'glasses on' look."""
+LENSES = {
+    "CLASSIC": "Black and white, high contrast.",
+    "REVEAL": "Hard ink, grain and scanlines.",
+    "FOCUS": "Room goes dark. Faces stay lit.",
+    "EDGE": "White outlines on black.",
+    "X-RAY": "Inverted black and white.",
+    "HEAT": "Heat-map colors.",
+    "NONE": "Normal color video.",
+}
+DEFAULT_LENS = {"lens": "REVEAL", "strength": 100}
+_MASKS = {}
+
+
+def _gray(bgr):
+    """Gray with local contrast lifted."""
     g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     clahe = cv2.createCLAHE(
         clipLimit=3.0, tileGridSize=(8, 8)
     )
-    g = clahe.apply(g)
-    g = cv2.convertScaleAbs(g, alpha=1.3, beta=-30)
+    return clahe.apply(g)
+
+
+def _grain(g, amount):
     noise = np.random.randint(
-        0, 24, g.shape, dtype=np.uint8
+        0, amount, g.shape, dtype=np.uint8
     )
-    g = cv2.add(g, noise)
-    return cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+    return cv2.add(g, noise)
+
+
+def _film_mask(h, w):
+    """Scanlines + dark corners, made once."""
+    key = (h, w)
+    if key not in _MASKS:
+        if len(_MASKS) > 8:
+            _MASKS.clear()
+        kx = cv2.getGaussianKernel(w, w * 0.55)
+        ky = cv2.getGaussianKernel(h, h * 0.55)
+        vig = ky @ kx.T
+        vig = vig / vig.max()
+        vig = 0.35 + 0.65 * vig
+        vig[::3, :] *= 0.78
+        _MASKS[key] = (vig * 255).astype(np.uint8)
+    return _MASKS[key]
+
+
+def _apply_mask(g, mask):
+    return cv2.multiply(g, mask, scale=1 / 255.0)
+
+
+def lens_classic(bgr, boxes):
+    g = _gray(bgr)
+    g = cv2.convertScaleAbs(g, alpha=1.3, beta=-30)
+    return _grain(g, 24)
+
+
+def lens_reveal(bgr, boxes):
+    g = _gray(bgr)
+    h, w = g.shape
+    block = max(15, (w // 40) | 1)
+    ink = cv2.adaptiveThreshold(
+        cv2.GaussianBlur(g, (5, 5), 0), 255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY, block, 6,
+    )
+    hard = cv2.convertScaleAbs(
+        g, alpha=1.6, beta=-60
+    )
+    g = cv2.addWeighted(ink, 0.55, hard, 0.45, 0)
+    g = _apply_mask(g, _film_mask(h, w))
+    return _grain(g, 30)
+
+
+def lens_focus(bgr, boxes):
+    lit = lens_classic(bgr, boxes)
+    h, w = lit.shape
+    dark = cv2.convertScaleAbs(lit, alpha=0.3)
+    if not boxes:
+        return dark
+    # Soft-edged spotlight on each face,
+    # blurred at quarter size to stay fast.
+    sh, sw = max(1, h // 4), max(1, w // 4)
+    spot = np.zeros((sh, sw), np.uint8)
+    for x1, y1, x2, y2 in boxes:
+        px = (x2 - x1) // 3
+        py = (y2 - y1) // 3
+        cv2.rectangle(
+            spot,
+            ((x1 - px) // 4, (y1 - py) // 4),
+            ((x2 + px) // 4, (y2 + py) // 4),
+            255, -1,
+        )
+    k = max(3, (sw // 12) | 1)
+    spot = cv2.GaussianBlur(spot, (k, k), 0)
+    spot = cv2.resize(spot, (w, h))
+    a = cv2.multiply(lit, spot, scale=1 / 255.0)
+    b = cv2.multiply(
+        dark, 255 - spot, scale=1 / 255.0
+    )
+    return cv2.add(a, b)
+
+
+def lens_edge(bgr, boxes):
+    g = cv2.GaussianBlur(_gray(bgr), (5, 5), 0)
+    edges = cv2.Canny(g, 40, 110)
+    edges = cv2.dilate(
+        edges, np.ones((2, 2), np.uint8)
+    )
+    faint = cv2.convertScaleAbs(g, alpha=0.18)
+    return cv2.max(edges, faint)
+
+
+def lens_xray(bgr, boxes):
+    g = 255 - _gray(bgr)
+    g = cv2.convertScaleAbs(g, alpha=1.4, beta=-40)
+    return _grain(g, 16)
+
+
+def lens_heat(bgr, boxes):
+    g = cv2.GaussianBlur(_gray(bgr), (3, 3), 0)
+    return cv2.applyColorMap(g, cv2.COLORMAP_INFERNO)
+
+
+LENS_FUNCS = {
+    "CLASSIC": lens_classic,
+    "REVEAL": lens_reveal,
+    "FOCUS": lens_focus,
+    "EDGE": lens_edge,
+    "X-RAY": lens_xray,
+    "HEAT": lens_heat,
+}
+
+
+def apply_lens(bgr, glasses, boxes=()):
+    """Run the chosen lens at its strength."""
+    if not isinstance(glasses, dict):
+        glasses = DEFAULT_LENS
+    name = glasses.get("lens", "NONE")
+    func = LENS_FUNCS.get(name)
+    if func is None:
+        return bgr.copy()
+    out = func(bgr, list(boxes))
+    if out.ndim == 2:
+        out = cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
+    a = glasses.get("strength", 100) / 100.0
+    if a < 1.0:
+        out = cv2.addWeighted(out, a, bgr, 1 - a, 0)
+    return out
 
 
 def scale_for(w):
@@ -736,8 +870,9 @@ def draw_room(bgr, people, glasses, rec=False):
     people: list of dicts with id, pts,
     labels, status, top.
     """
-    img = reveal(bgr) if glasses else bgr.copy()
-    h, w = img.shape[:2]
+    h, w = bgr.shape[:2]
+    boxes = [face_box(p["pts"], w, h) for p in people]
+    img = apply_lens(bgr, glasses, boxes)
     s = scale_for(w)
     m = int(10 * s)
     n = len(people)
@@ -962,7 +1097,7 @@ class LiveProcessor:
         self.lm = make_landmarker(mpath, self.faces)
         self.ids = FaceIDs()
         self.trackers = {}
-        self.glasses = True
+        self.glasses = dict(DEFAULT_LENS)
         self.rec = False
         self.t0 = time.time()
         self.last_ms = -1
@@ -1062,10 +1197,19 @@ def flag_settings(live=False):
     """Draw the sidebar and return a cfg dict."""
     sb = st.sidebar
     sb.markdown("### SETTINGS")
-    glasses = sb.toggle(
-        "PUT ON THE GLASSES", value=True,
-        help="Hard black-and-white view.",
+    sb.markdown("### THE GLASSES")
+    names = list(LENSES)
+    lens = sb.selectbox(
+        "LENS", names,
+        index=names.index(DEFAULT_LENS["lens"]),
+        format_func=lambda n: f"{n}: {LENSES[n]}",
     )
+    strength = sb.slider(
+        "LENS STRENGTH", 0, 100, 100, 5,
+        help="0 = normal video, 100 = full lens.",
+        disabled=lens == "NONE",
+    )
+    glasses = {"lens": lens, "strength": strength}
     sb.markdown("### THE ROOM")
     faces = sb.slider(
         "PEOPLE TO TRACK", 1, 6, 4,
