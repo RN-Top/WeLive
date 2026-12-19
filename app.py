@@ -702,13 +702,21 @@ class LiveTracker:
         self.recent = []
         self.top = []
         self.mask = None
+        self.reader = FaceReader(self.cfg["base_s"])
+        self.looks = None
 
     def set_cfg(self, cfg):
         self.cfg = dict(cfg)
 
-    def update(self, t, row):
+    def update(self, t, row, extras=None):
         """Feed one frame. Returns (status, labels)."""
         cfg = self.cfg
+        hints = []
+        self.looks = None
+        if extras is not None and cfg.get("deep", True):
+            hints, self.looks = self.reader.update(
+                t, row, extras
+            )
         if self.mu is None:
             return self._calibrate(t, row)
         z = (row - self.mu) / self.sd
@@ -746,6 +754,8 @@ class LiveTracker:
                 self.mask = MaskReader(self.mu, self.sd)
             for hint in self.mask.update(t, row):
                 labels.append(f"MASK: {hint}")
+        for hint in hints:
+            labels.append(f"READ: {hint}")
         return "WATCHING", labels
 
     def _calibrate(self, t, row):
@@ -763,6 +773,217 @@ class LiveTracker:
             return "BASELINE SET", []
         secs = max(0, int(left) + 1)
         return f"HOLD STILL  BASELINE {secs}S", []
+
+
+# ==============================
+# DEEP READ
+# ==============================
+# Face reading from published research.
+# These are reasons to look closer. None
+# of them proves lying: studies find the
+# link between such cues and deception
+# is weak (DePaulo et al., 2003).
+
+# Basic emotions as FACS Action Unit
+# combinations (Ekman & Friesen, EMFACS).
+EMOTIONS = {
+    "HAPPY": ["AU6", "AU12"],
+    "SAD": ["AU1", "AU4", "AU15"],
+    "SURPRISE": ["AU1", "AU2", "AU5", "AU26"],
+    "FEAR": ["AU1", "AU2", "AU4", "AU5", "AU20"],
+    "ANGER": ["AU4", "AU5", "AU7", "AU24"],
+    "DISGUST": ["AU9", "AU15"],
+}
+_CODES = [short(n) for n in AU_NAMES]
+_EMO_IDX = {
+    k: [_CODES.index(c) for c in v]
+    for k, v in EMOTIONS.items()
+}
+# Extra signals from the raw blendshapes.
+EXTRA_NAMES = ["blink", "gaze", "asym_smile",
+               "asym_dimple"]
+
+
+def read_extras(shapes):
+    """Blink, gaze and one-sidedness."""
+    g = shapes.get
+    blink = max(g("eyeBlinkLeft", 0.0),
+                g("eyeBlinkRight", 0.0))
+    gaze = max(
+        g("eyeLookOutLeft", 0.0),
+        g("eyeLookOutRight", 0.0),
+        g("eyeLookInLeft", 0.0),
+        g("eyeLookInRight", 0.0),
+        (g("eyeLookDownLeft", 0.0)
+         + g("eyeLookDownRight", 0.0)) / 2,
+        (g("eyeLookUpLeft", 0.0)
+         + g("eyeLookUpRight", 0.0)) / 2,
+    )
+    asym_smile = abs(g("mouthSmileLeft", 0.0)
+                     - g("mouthSmileRight", 0.0))
+    asym_dimple = abs(g("mouthDimpleLeft", 0.0)
+                      - g("mouthDimpleRight", 0.0))
+    return np.array(
+        [blink, gaze, asym_smile, asym_dimple],
+        dtype=np.float32,
+    )
+
+
+class FaceReader:
+    """Deeper read of one person, frame by
+    frame, against their own calm baseline.
+
+    update() returns (hints, looks):
+    hints: list like "OFF BASELINE"
+    looks: "HAPPY", "ANGER"... or None
+    """
+
+    def __init__(self, base_s):
+        self.base_s = base_s
+        self.t0 = None
+        self.buf = []
+        self.ready = False
+        self.blinks = []
+        self.blink_armed = True
+        self.win = []
+        self.look = None
+        self.look_t0 = 0.0
+        self.asym_t0 = None
+
+    def _blink(self, t, b):
+        if self.blink_armed and b > 0.5:
+            self.blinks.append(t)
+            self.blink_armed = False
+        elif b < 0.35:
+            self.blink_armed = True
+
+    def _calibrate(self, t, row, ex):
+        if self.t0 is None:
+            self.t0 = t
+        self.buf.append((t, row, ex))
+        self._blink(t, ex[0])
+        span = t - self.t0
+        if span < self.base_s or len(self.buf) < 10:
+            return
+        rows = np.array([b[1] for b in self.buf])
+        exs = np.array([b[2] for b in self.buf])
+        self.mu = rows.mean(axis=0)
+        self.sd = np.maximum(rows.std(axis=0), 0.02)
+        self.base_gaze = float(
+            (exs[:, 1] > 0.45).mean()
+        )
+        self.base_asym = exs[:, 2:4].mean(axis=0)
+        self.base_rate = 60 * len(self.blinks) / span
+        self.t_ready = t
+        self.buf = []
+        self.ready = True
+
+    def update(self, t, row, ex):
+        if not self.ready:
+            self._calibrate(t, row, ex)
+            return [], None
+        hints = []
+        self._blink(t, ex[0])
+        self.blinks = [b for b in self.blinks
+                       if t - b <= 10]
+        if self.win and t - self.win[-1][0] > 0.5:
+            self.win = []
+        self.win.append((t, row, ex))
+        while t - self.win[0][0] > 3.0:
+            self.win.pop(0)
+        span = t - self.win[0][0]
+        if span >= 2.0:
+            rows = np.array([w[1] for w in self.win])
+            exs = np.array([w[2] for w in self.win])
+            z = np.abs((rows - self.mu) / self.sd)
+            if float(z.mean()) > 1.8:
+                hints.append("OFF BASELINE")
+            gaze = float((exs[:, 1] > 0.45).mean())
+            if gaze - self.base_gaze > 0.4:
+                hints.append("LOOKING AWAY")
+        since = t - self.t_ready
+        rate = 6 * len(self.blinks)
+        if (len(self.blinks) >= 5
+                and rate > max(2 * self.base_rate, 30)):
+            hints.append("BLINKING FAST")
+        if (since >= 10 and not self.blinks
+                and self.base_rate >= 12):
+            hints.append("BLINKS HELD BACK")
+        asym = float(np.max(ex[2:4] - self.base_asym))
+        if asym > 0.18:
+            if self.asym_t0 is None:
+                self.asym_t0 = t
+            if t - self.asym_t0 >= 0.3:
+                hints.append("ONE-SIDED (CONTEMPT?)")
+        else:
+            self.asym_t0 = None
+        return hints, self._looks(t, row)
+
+    def _looks(self, t, row):
+        rise = np.clip(row - self.mu, 0, None)
+        best, score = None, 0.12
+        for name, idx in _EMO_IDX.items():
+            vals = rise[idx]
+            if (vals > 0.08).mean() < 0.6:
+                continue
+            s = float(vals.mean())
+            if s > score:
+                best, score = name, s
+        if best != self.look:
+            self.look = best
+            self.look_t0 = t
+        # Only report a look held 0.3 s+.
+        if best and t - self.look_t0 >= 0.3:
+            return best
+        return None
+
+
+def read_events(rows, extras, times, fidx, base_s):
+    """Run the deep read over a whole clip."""
+    reader = FaceReader(base_s)
+    events = []
+    open_ = {}
+    last = None
+    for k in range(len(times)):
+        if np.isnan(rows[k]).any():
+            names = []
+        else:
+            hints, looks = reader.update(
+                times[k], rows[k], extras[k]
+            )
+            names = [("read", h) for h in hints]
+            if looks:
+                names.append(("looks", looks))
+        for key in list(open_):
+            if key not in names:
+                k0 = open_.pop(key)
+                events.append(_read_event(
+                    key, k0, k, times, fidx
+                ))
+        for key in names:
+            open_.setdefault(key, k)
+        last = k
+    for key, k0 in open_.items():
+        events.append(_read_event(
+            key, k0, last, times, fidx
+        ))
+    return events
+
+
+def _read_event(key, k0, k1, times, fidx):
+    kind, name = key
+    return {
+        "kind": kind,
+        "au": name,
+        "code": "READ" if kind == "read" else "LOOKS",
+        "start_s": round(float(times[k0]), 3),
+        "dur_ms": int(
+            (times[k1] - times[k0]) * 1000
+        ),
+        "peak_z": 0.0,
+        "start_f": int(fidx[k0]),
+        "end_f": int(fidx[k1]),
+    }
 
 
 # ==============================
@@ -1187,9 +1408,11 @@ def draw_person(img, p, s):
     if status.startswith("HOLD"):
         secs = status.split()[-1]
         name = f"{name} BASELINE {secs}"
+    elif p.get("looks"):
+        name = f"{name} / LOOKS {p['looks']}"
     tag(img, name, box[0], box[1] - 2, s)
     y = box[3] + m
-    for lab in labels[:3]:
+    for lab in labels[:5]:
         if y > h - int(40 * s):
             break
         y = text_bar(img, lab, box[0], y, s) + 2
@@ -1298,8 +1521,9 @@ def analyze(path, mpath, cfg, prog=None):
             k = len(times)
             here = []
             for (pts, shapes), pid in zip(found, pids):
-                seen.setdefault(pid, {})[k] = \
-                    au_row(shapes)
+                seen.setdefault(pid, {})[k] = (
+                    au_row(shapes), read_extras(shapes)
+                )
                 here.append((pid, pts))
             faces.append(here)
             times.append(t)
@@ -1312,16 +1536,23 @@ def analyze(path, mpath, cfg, prog=None):
             )
     cap.release()
     finder.close()
-    rows = {}
+    rows, extras = {}, {}
     for pid, got in seen.items():
         arr = np.full(
             (len(times), len(AU_NAMES)), np.nan,
             dtype=np.float32,
         )
-        for k, row in got.items():
+        ex = np.zeros(
+            (len(times), len(EXTRA_NAMES)),
+            dtype=np.float32,
+        )
+        for k, (row, x) in got.items():
             arr[k] = row
+            ex[k] = x
         rows[pid] = arr
+        extras[pid] = ex
     return {
+        "extras": extras,
         "fps": fps,
         "total": i,
         "times": np.array(times),
@@ -1355,8 +1586,25 @@ def find_all_events(data, cfg):
             ):
                 e["person"] = f"P{pid}"
                 events.append(e)
+        if cfg.get("deep", True):
+            for e in read_events(
+                arr, data["extras"][pid],
+                data["times"], data["fidx"],
+                cfg["base_s"],
+            ):
+                e["person"] = f"P{pid}"
+                events.append(e)
     events.sort(key=lambda e: e["start_s"])
     return events, zs
+
+
+def _looks_at(i, pid, events):
+    for e in events:
+        if (e.get("kind") == "looks"
+                and e["person"] == f"P{pid}"
+                and e["start_f"] <= i <= e["end_f"]):
+            return e["au"]
+    return None
 
 
 def _labels_at(i, pid, events, hold):
@@ -1366,8 +1614,12 @@ def _labels_at(i, pid, events, hold):
             continue
         if not e["start_f"] <= i <= e["end_f"] + hold:
             continue
+        if e.get("kind") == "looks":
+            continue
         if e.get("kind") == "mask":
             out.append(f"MASK: {e['au']}")
+        elif e.get("kind") == "read":
+            out.append(f"READ: {e['au']}")
         else:
             out.append(
                 f"{e['code']}  Z{e['peak_z']:.1f}"
@@ -1406,6 +1658,7 @@ def render(path, data, events, cfg, glasses,
                 "labels": _labels_at(
                     i, pid, events, hold
                 ),
+                "looks": _looks_at(i, pid, events),
             })
         img = draw_room(bgr, people, glasses)
         writer.append_data(
@@ -1517,7 +1770,8 @@ class LiveProcessor:
                     tr = LiveTracker(AU_NAMES, self.cfg)
                     self.trackers[pid] = tr
                 status, labels = tr.update(
-                    t, au_row(shapes)
+                    t, au_row(shapes),
+                    read_extras(shapes),
                 )
                 people.append({
                     "id": pid,
@@ -1525,6 +1779,7 @@ class LiveProcessor:
                     "labels": labels,
                     "status": status,
                     "top": tr.top,
+                    "looks": tr.looks,
                 })
             for pid in list(self.trackers):
                 if pid not in self.ids.last:
@@ -1626,6 +1881,13 @@ def flag_settings(live=False):
         "ACTION UNITS TO WATCH",
         AU_NAMES, default=DEFAULT_WATCH,
     )
+    deep = sb.toggle(
+        "DEEP READ", value=True,
+        help="Expression read (FACS emotions), "
+             "off-baseline, blink changes, "
+             "looking away, one-sided "
+             "expressions. Cues only.",
+    )
     masks = sb.toggle(
         "MASK READER", value=True,
         help="Hints of posed smiles and faces "
@@ -1643,6 +1905,7 @@ def flag_settings(live=False):
         "max_ms": max_ms,
         "watch": watch,
         "masks": masks,
+        "deep": deep,
     }
     if not live:
         sb.markdown("### SPEED")
@@ -2747,6 +3010,14 @@ def page_about():
          "lift. HELD STILL means the face moved "
          "far less than its own baseline. Hints "
          "only: this research is not settled.")
+    note("Deep read: LOOKS uses Ekman's FACS "
+         "rules for basic emotions. READ cues: "
+         "OFF BASELINE, BLINKING FAST, BLINKS "
+         "HELD BACK, LOOKING AWAY, ONE-SIDED "
+         "(contempt sign). Studies link these to "
+         "stress, effort or feeling, but only "
+         "weakly to lying. Treat them as moments "
+         "to look closer, not verdicts.")
     note("The STEP OUT lens is a look. It treats "
          "every face the same and can't tell "
          "anything about who a person is.")

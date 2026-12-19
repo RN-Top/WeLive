@@ -126,6 +126,14 @@ TWILIO_AUTH_TOKEN = "your token"
 - **Spike length**: default 40-500 ms.
 - **Action units**: AU26 (jaw) is off by
   default because talking triggers it.
+- **Deep read**: LOOKS (emotion from
+  Ekman's FACS rules: happy, sad, surprise,
+  fear, anger, disgust) plus READ cues:
+  off baseline, blinking fast, blinks held
+  back, looking away, one-sided (contempt)
+  expressions. Each is measured against
+  that person's own baseline. Cues for a
+  closer look, not lie verdicts.
 - **Mask reader**: hints of masked
   expressions. POSED SMILE? = the mouth
   smiles but the cheeks don't lift.
