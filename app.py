@@ -1970,22 +1970,23 @@ def _quiet_wait(proc, limit, beat):
 def resolve_link(url, beat=None):
     """What kind of link is this?
 
-    Returns (kind, title, is_live).
+    Returns (kind, title, is_live, info_path).
     kind: "direct" video, "image", or "page"
     (a site like YouTube that yt-dlp reads).
     """
     low = url.lower().split("?")[0]
     if url.startswith(("rtmp://", "rtsp://")):
-        return "direct", url, True
+        return "direct", url, True, None
     if low.endswith(VIDEO_EXT):
-        return "direct", url, False
+        return "direct", url, False, None
     if low.endswith(IMAGE_EXT):
-        return "image", url, False
+        return "image", url, False, None
     cache = st.session_state.setdefault(
         "wl_links", {}
     )
     hit = cache.get(url)
-    if hit and time.time() - hit[0] < 600:
+    if (hit and time.time() - hit[0] < 600
+            and os.path.exists(hit[1][3])):
         return hit[1]
     cmd = ytdlp_cmd() + [
         "-J", "-f", YT_FORMAT, url,
@@ -2015,6 +2016,14 @@ def resolve_link(url, beat=None):
                 else "No playable video found."
             )
         info = json.loads(text)
+        # Save what yt-dlp found, so the
+        # download can start right away
+        # without looking it all up again.
+        fd, info_path = tempfile.mkstemp(
+            suffix=".info.json"
+        )
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
     finally:
         if proc.poll() is None:
             try:
@@ -2029,19 +2038,20 @@ def resolve_link(url, beat=None):
     live = bool(info.get("is_live"))
     if live:
         title = "LIVE: " + title
-    result = ("page", title, live)
+    result = ("page", title, live, info_path)
     cache[url] = (time.time(), result)
     return result
 
 
-FIRST_WAIT = 40
+FIRST_WAIT = 60
 FREEZE_S = 15
 
 
 class Source:
     """An open video, direct or through yt-dlp."""
 
-    def __init__(self, url, kind, beat=None):
+    def __init__(self, url, kind, beat=None,
+                 info=None):
         self.proc = None
         self.log = None
         self.container = None
@@ -2056,8 +2066,12 @@ class Source:
         self.log = tempfile.TemporaryFile()
         cmd = ytdlp_cmd() + [
             "-q", "-f", YT_FORMAT,
-            "--hls-use-mpegts", "-o", "-", url,
+            "--hls-use-mpegts", "-o", "-",
         ]
+        if info and os.path.exists(info):
+            cmd += ["--load-info-json", info]
+        else:
+            cmd += [url]
         # Own process group, so stopping it
         # also stops the FFmpeg it starts.
         self.proc = subprocess.Popen(
@@ -2197,6 +2211,7 @@ class Player:
         self.skipped = 0
         self.frozen = False
         self.last_frame = time.time()
+        self.last_draw = 0.0
 
     def _watchdog(self, src, done):
         """Kill a feed that freezes mid-stream,
@@ -2267,8 +2282,16 @@ class Player:
             self.writer.append_data(
                 cv2.cvtColor(out, cv2.COLOR_BGR2RGB)
             )
-        self.view.image(out, channels="BGR",
-                        width="stretch")
+        # Send at most ~12 light JPEG frames a
+        # second, so the phone keeps up.
+        now = time.time()
+        if now - self.last_draw >= 1 / 12:
+            self.last_draw = now
+            self.view.image(
+                fit(out, 720), channels="BGR",
+                width="stretch",
+                output_format="JPEG",
+            )
         if self.seen % 30 == 0:
             pct = 100 * self.skipped / self.seen
             self.info.caption(
@@ -2281,7 +2304,8 @@ class Player:
             self.writer.close()
 
 
-def run_link(url, kind, live, proc, record, path):
+def run_link(url, kind, live, proc, record, path,
+             info=None):
     """Play a link, reconnecting live feeds."""
     status = st.empty()
     player = Player(proc, record, path)
@@ -2302,7 +2326,11 @@ def run_link(url, kind, live, proc, record, path):
                     )
 
                 beat(0)
-                src = Source(url, kind, beat)
+                # First try reuses the lookup.
+                # Retries look it up fresh.
+                src = Source(url, kind, beat,
+                             info if attempt == 0
+                             else None)
                 status.caption("READING FACES")
                 shown = player.play(src)
                 status.empty()
@@ -2392,7 +2420,9 @@ def _browse(url, cfg, glasses, record, path):
 
     try:
         beat(0)
-        kind, title, live = resolve_link(url, beat)
+        kind, title, live, info = resolve_link(
+            url, beat
+        )
     except Exception as e:
         finding.empty()
         st.error("CAN'T OPEN THAT LINK. "
@@ -2412,10 +2442,14 @@ def _browse(url, cfg, glasses, record, path):
     old = st.session_state.pop("wl_browser", None)
     if old is not None:
         old.finder.close()
+    # Read faces at 640 wide for speed on
+    # the free server.
+    cfg = dict(cfg, detail=min(cfg["detail"], 640))
     proc = LiveProcessor(mpath, cfg)
     proc.set_cfg(cfg, glasses, record)
     st.session_state["wl_browser"] = proc
-    run_link(url, kind, live, proc, record, path)
+    run_link(url, kind, live, proc, record, path,
+             info)
 
 
 # ==============================
