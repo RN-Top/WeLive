@@ -3242,6 +3242,7 @@ class Player:
         start = self.clock
         first = None
         shown = 0
+        last_show = time.time()
         for n, frame in enumerate(c.decode(vs)):
             if self.keep and n % 10 == 0:
                 self.keep()
@@ -3255,13 +3256,23 @@ class Player:
             vt -= first
             self.clock = start + vt
             self.seen += 1
-            lag = (time.time() - t_wall) - vt
-            if lag > 0.25:
+            now = time.time()
+            lag = (now - t_wall) - vt
+            if lag > 2.0:
+                # Hopelessly behind: reset the
+                # clock to now instead of
+                # skipping forever.
+                t_wall = now - vt
+                lag = 0.0
+            if lag > 0.25 and now - last_show < 1.0:
                 self.skipped += 1
                 continue
             if lag < 0:
                 time.sleep(min(-lag, 0.5))
+            # Always shows at least about one
+            # frame a second, even when slow.
             self._show(frame, fps)
+            last_show = time.time()
             shown += 1
         return shown
 
@@ -3288,11 +3299,13 @@ class Player:
                 width="stretch",
                 output_format="JPEG",
             )
-        if self.seen % 30 == 0:
-            pct = 100 * self.skipped / self.seen
+        self.drawn = getattr(self, "drawn", 0) + 1
+        if self.drawn % 10 == 1:
+            pct = 100 * self.skipped / max(self.seen, 1)
             self.info.caption(
-                f"{self.clock:.0f}S IN  ·  SKIPPED "
-                f"{pct:.0f}% OF FRAMES TO STAY LIVE"
+                f"LIVE  ·  {self.clock:.0f}S IN  ·  "
+                f"{self.seen} FRAMES IN, "
+                f"{pct:.0f}% SKIPPED TO STAY LIVE"
             )
 
     def close(self):
@@ -3329,7 +3342,7 @@ def run_link(url, kind, live, proc, record, path,
                 src = Source(url, kind, beat,
                              info if attempt == 0
                              else None)
-                status.caption("READING FACES")
+                status.caption("WAITING FOR THE FIRST PICTURE")
                 shown = player.play(src)
                 status.empty()
             except (av.error.FFmpegError, OSError,
