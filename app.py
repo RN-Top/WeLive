@@ -2384,23 +2384,31 @@ def flag_settings(live=False):
     )
     glasses = {"lens": lens, "strength": strength}
     sb.markdown("### THE ROOM")
+    if live:
+        sb.caption("LIVE IS SET UP FOR SPEED "
+                   "AUTOMATICALLY. IT READS FACES "
+                   "AS OFTEN AS THE SERVER CAN "
+                   "KEEP UP.")
     faces = sb.slider(
-        "PEOPLE TO TRACK", 1, 10, 6,
+        "PEOPLE TO TRACK", 1, 10, 3 if live else 6,
         help="More people = slower.",
     )
-    search = sb.select_slider(
-        "FACE SEARCH",
-        options=["NORMAL", "DEEP", "DEEPER"],
-        value="NORMAL",
-        help="DEEP and DEEPER zoom into parts "
-             "of the picture to find small, "
-             "far-away faces. Much slower: "
-             "best for uploaded clips.",
-    )
+    if live:
+        # Deep search is far too heavy live.
+        search = "NORMAL"
+    else:
+        search = sb.select_slider(
+            "FACE SEARCH",
+            options=["NORMAL", "DEEP", "DEEPER"],
+            value="NORMAL",
+            help="DEEP and DEEPER zoom into parts "
+                 "of the picture to find small, "
+                 "far-away faces. Slower.",
+        )
     detail = sb.select_slider(
         "PICTURE DETAIL",
-        options=[640, 800, 960, 1280],
-        value=960,
+        options=[480, 640, 800, 960, 1280],
+        value=640 if live else 960,
         help="Higher finds smaller faces "
              "farther away, but runs slower.",
     )
@@ -2448,6 +2456,9 @@ def flag_settings(live=False):
              "held unusually still. Hints only.",
     )
     cfg = {
+        # Live: the face model runs only as
+        # often as the server can manage.
+        "budget": live,
         "faces": faces,
         "search": {"NORMAL": 1, "DEEP": 2,
                    "DEEPER": 3}[search],
@@ -3431,6 +3442,24 @@ def _sound_source(url, kind, info, state):
             url, timeout=20,
             options={"rw_timeout": "20000000"},
         )
+    # Fast path: if the lookup already found
+    # a stream with sound (like CBS live),
+    # play its address directly.
+    direct = _direct_with_sound(info)
+    if direct:
+        stream, headers = direct
+        opts = {"rw_timeout": "20000000"}
+        if headers:
+            opts["headers"] = "".join(
+                f"{k}: {v}\r\n"
+                for k, v in headers.items()
+            )
+        try:
+            return MediaPlayer(
+                stream, timeout=20, options=opts
+            )
+        except Exception:
+            pass
     cmd = ytdlp_cmd() + [
         "-q", "-f", SOUND_FORMAT,
         "--hls-use-mpegts", "-o", "-",
@@ -3447,6 +3476,27 @@ def _sound_source(url, kind, info, state):
     state["proc"] = proc
     state["log"] = log
     return MediaPlayer(proc.stdout, timeout=60)
+
+
+def _direct_with_sound(info):
+    """(url, headers) from the saved lookup,
+    if it has picture and sound together."""
+    if not info or not os.path.exists(info):
+        return None
+    try:
+        with open(info) as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if data.get("requested_formats"):
+        return None
+    url = data.get("url")
+    a = data.get("acodec")
+    v = data.get("vcodec")
+    if not url or a in (None, "none") or \
+            v in (None, "none"):
+        return None
+    return url, dict(data.get("http_headers") or {})
 
 
 def _sound_stop(state):
@@ -3502,9 +3552,8 @@ def _sound_play(url, kind, live, info, proc,
 
     config, relay = rtc_config()
     relay_help(relay)
-    note("Tap the speaker on the video if it's "
-         "muted. It can take up to a minute to "
-         "start.")
+    note("Tap START on the video box. If it's "
+         "quiet, tap the speaker icon.")
     slug = abs(hash(url)) % 10 ** 8
     ctx = webrtc_streamer(
         key=f"wl-sound-{slug}-{int(record)}",
@@ -3514,8 +3563,13 @@ def _sound_play(url, kind, live, info, proc,
             "video": True,
             "audio": True,
         },
-        desired_playing_state=True,
         player_factory=factory,
+        video_html_attrs={
+            "autoPlay": True,
+            "controls": True,
+            "playsInline": True,
+            "style": {"width": "100%"},
+        },
         video_frame_callback=callback,
         audio_frame_callback=hear,
         async_processing=True,
@@ -3523,7 +3577,11 @@ def _sound_play(url, kind, live, info, proc,
             recorder if record else None
         ),
     )
-    if not ctx.state.playing:
+    if ctx.state.playing:
+        note("No picture after 30 seconds? Turn "
+             "SOUND off above for the silent "
+             "player.")
+    else:
         _sound_stop(state)
         err = state.get("last_error")
         if err:
