@@ -587,6 +587,99 @@ def top_moves(names, vals, is_z, n=3):
     return out
 
 
+class MaskReader:
+    """Hints of masked expressions.
+
+    POSED SMILE?  The mouth smiles but the
+    cheeks and eyes don't join in. Genuine
+    smiles usually lift the cheeks (AU6).
+    HELD STILL  The face moves far less
+    than this person's own calm baseline.
+    These are hints. The research on posed
+    vs real smiles is not settled.
+    """
+
+    SMILE = AU_NAMES.index("AU12 LIP CORNER PULL")
+    CHEEK = AU_NAMES.index("AU6 CHEEK RAISE")
+
+    def __init__(self, mu, sd):
+        self.mu = mu
+        self.sd = sd
+        self.win = []
+        self.smile_t0 = None
+
+    def update(self, t, row):
+        """Feed one frame. Returns active hints."""
+        out = []
+        s_up = float(row[self.SMILE] - self.mu[self.SMILE])
+        c_up = float(row[self.CHEEK] - self.mu[self.CHEEK])
+        posed = s_up > 0.25 and c_up < 0.3 * s_up
+        if not posed:
+            self.smile_t0 = None
+        elif self.smile_t0 is None:
+            self.smile_t0 = t
+        if (self.smile_t0 is not None
+                and t - self.smile_t0 >= 0.4):
+            out.append("POSED SMILE?")
+        # Stillness over the last 3 seconds.
+        if self.win and t - self.win[-1][0] > 0.5:
+            self.win = []
+        self.win.append((t, row))
+        while t - self.win[0][0] > 3.0:
+            self.win.pop(0)
+        span = t - self.win[0][0]
+        if span >= 2.5 and len(self.win) >= 10:
+            arr = np.array([r for _, r in self.win])
+            motion = float(
+                (arr.std(axis=0) / self.sd).mean()
+            )
+            if motion < 0.4:
+                out.append("HELD STILL")
+        return out
+
+
+def mask_events(arr, times, fidx, mu, sd):
+    """Run the mask reader over a whole clip."""
+    reader = MaskReader(mu, sd)
+    events = []
+    open_ = {}
+    last_k = None
+    for k in range(len(times)):
+        row = arr[k]
+        if np.isnan(row).any():
+            hints = []
+        else:
+            hints = reader.update(times[k], row)
+        for name in list(open_):
+            if name not in hints:
+                k0 = open_.pop(name)
+                events.append(_mask_event(
+                    name, k0, k, times, fidx
+                ))
+        for name in hints:
+            open_.setdefault(name, k)
+        last_k = k
+    for name, k0 in open_.items():
+        events.append(_mask_event(
+            name, k0, last_k, times, fidx
+        ))
+    return events
+
+
+def _mask_event(name, k0, k1, times, fidx):
+    dur = float(times[k1] - times[k0])
+    return {
+        "kind": "mask",
+        "au": name,
+        "code": "MASK",
+        "start_s": round(float(times[k0]), 3),
+        "dur_ms": int(dur * 1000),
+        "peak_z": 0.0,
+        "start_f": int(fidx[k0]),
+        "end_f": int(fidx[k1]),
+    }
+
+
 class LiveTracker:
     """Same idea, one frame at a time."""
 
@@ -603,6 +696,7 @@ class LiveTracker:
         self.open = {}
         self.recent = []
         self.top = []
+        self.mask = None
 
     def set_cfg(self, cfg):
         self.cfg = dict(cfg)
@@ -642,6 +736,11 @@ class LiveTracker:
             f"{c}  Z{p:.1f}  {int(d * 1000)}MS"
             for _, c, p, d in self.recent
         ]
+        if cfg.get("masks", True):
+            if self.mask is None:
+                self.mask = MaskReader(self.mu, self.sd)
+            for hint in self.mask.update(t, row):
+                labels.append(f"MASK: {hint}")
         return "WATCHING", labels
 
     def _calibrate(self, t, row):
@@ -685,6 +784,7 @@ def fit(bgr, max_w=960):
 
 
 LENSES = {
+    "STEP OUT": "Out of the matrix: code rain.",
     "CLASSIC": "Black and white, high contrast.",
     "REVEAL": "Hard ink, grain and scanlines.",
     "FOCUS": "Room goes dark. Faces stay lit.",
@@ -693,7 +793,7 @@ LENSES = {
     "HEAT": "Heat-map colors.",
     "NONE": "Normal color video.",
 }
-DEFAULT_LENS = {"lens": "REVEAL", "strength": 100}
+DEFAULT_LENS = {"lens": "STEP OUT", "strength": 100}
 _MASKS = {}
 
 
@@ -762,22 +862,7 @@ def lens_focus(bgr, boxes):
     dark = cv2.convertScaleAbs(lit, alpha=0.3)
     if not boxes:
         return dark
-    # Soft-edged spotlight on each face,
-    # blurred at quarter size to stay fast.
-    sh, sw = max(1, h // 4), max(1, w // 4)
-    spot = np.zeros((sh, sw), np.uint8)
-    for x1, y1, x2, y2 in boxes:
-        px = (x2 - x1) // 3
-        py = (y2 - y1) // 3
-        cv2.rectangle(
-            spot,
-            ((x1 - px) // 4, (y1 - py) // 4),
-            ((x2 + px) // 4, (y2 + py) // 4),
-            255, -1,
-        )
-    k = max(3, (sw // 12) | 1)
-    spot = cv2.GaussianBlur(spot, (k, k), 0)
-    spot = cv2.resize(spot, (w, h))
+    spot = _spot(boxes, h, w)
     a = cv2.multiply(lit, spot, scale=1 / 255.0)
     b = cv2.multiply(
         dark, 255 - spot, scale=1 / 255.0
@@ -806,7 +891,143 @@ def lens_heat(bgr, boxes):
     return cv2.applyColorMap(g, cv2.COLORMAP_INFERNO)
 
 
+GLYPHS = "01ABCDEFHKLMNXZ:=+*<>|"
+_RAIN = {}
+
+
+def _spot(boxes, h, w):
+    """Soft-edged light on each face (0-255)."""
+    sh, sw = max(1, h // 4), max(1, w // 4)
+    spot = np.zeros((sh, sw), np.uint8)
+    for x1, y1, x2, y2 in boxes:
+        px = (x2 - x1) // 3
+        py = (y2 - y1) // 3
+        cv2.rectangle(
+            spot,
+            ((x1 - px) // 4, (y1 - py) // 4),
+            ((x2 + px) // 4, (y2 + py) // 4),
+            255, -1,
+        )
+    k = max(3, (sw // 12) | 1)
+    spot = cv2.GaussianBlur(spot, (k, k), 0)
+    return cv2.resize(spot, (w, h))
+
+
+def _rain_state(h, w):
+    """Glyph sheet and falling heads, made once."""
+    key = (h, w)
+    if key in _RAIN:
+        return _RAIN[key]
+    if len(_RAIN) > 4:
+        _RAIN.clear()
+    cw = max(10, w // 64)
+    ch = int(cw * 1.4)
+    cols = w // cw + 1
+    rows = (2 * h) // ch + 2
+    sheet = np.zeros((rows * ch, cols * cw), np.uint8)
+    rng = np.random.default_rng(7)
+    scale = ch * 0.6 / 12.0
+    for c in range(cols):
+        for r in range(rows):
+            g = GLYPHS[rng.integers(len(GLYPHS))]
+            cv2.putText(
+                sheet, g, (c * cw + 1, (r + 1) * ch - 3),
+                cv2.FONT_HERSHEY_PLAIN, scale, 255, 1,
+                cv2.LINE_AA,
+            )
+    state = {
+        "cw": cw,
+        "ch": ch,
+        "cols": cols,
+        "sheet": sheet,
+        "heads": rng.uniform(-h, h, cols),
+        "speed": rng.uniform(h / 90, h / 30, cols),
+        "trail": rng.uniform(h * 0.25, h * 0.7, cols),
+        "off": 0,
+        "tick": 0,
+        "rng": rng,
+    }
+    _RAIN[key] = state
+    return state
+
+
+def _rain(h, w):
+    """One frame of falling code (0-255 gray)."""
+    st_ = _rain_state(h, w)
+    cw, cols = st_["cw"], st_["cols"]
+    st_["tick"] += 1
+    st_["heads"] += st_["speed"]
+    gone = st_["heads"] - st_["trail"] > h
+    n = int(gone.sum())
+    if n:
+        st_["heads"][gone] = st_["rng"].uniform(
+            -h * 0.6, 0, n
+        )
+    # Glyphs flicker: shift the sheet now
+    # and then by one glyph row.
+    if st_["tick"] % 6 == 0:
+        st_["off"] = (st_["off"] + st_["ch"]) % h
+    o = st_["off"]
+    glyphs = st_["sheet"][o:o + h, :cols * cw]
+    y = np.arange(h, dtype=np.float32)[:, None]
+    d = st_["heads"][None, :] - y
+    fade = 1.0 - d / st_["trail"][None, :]
+    fade[(d < 0) | (fade < 0)] = 0
+    fade = (fade * 255).astype(np.uint8)
+    fade = np.repeat(fade, cw, axis=1)
+    rain = cv2.multiply(glyphs, fade, scale=1 / 255.0)
+    return np.ascontiguousarray(rain[:, :w])
+
+
+def _glitch(img, rng):
+    """A few torn horizontal bands."""
+    h, w = img.shape[:2]
+    if rng.random() > 0.35:
+        return img
+    for _ in range(rng.integers(1, 4)):
+        y = int(rng.integers(0, h - 4))
+        bh = int(rng.integers(3, max(4, h // 30)))
+        shift = int(rng.integers(-w // 25, w // 25))
+        img[y:y + bh] = np.roll(
+            img[y:y + bh], shift, axis=1
+        )
+    return img
+
+
+def lens_step_out(bgr, boxes):
+    """Out of the matrix: code rain, glitch.
+
+    Every face is treated the same: lit and
+    clear. It is a look, not a verdict.
+    """
+    g = _gray(bgr)
+    h, w = g.shape
+    world = cv2.convertScaleAbs(g, alpha=0.45)
+    rain = _rain(h, w)
+    if boxes:
+        spot = _spot(boxes, h, w)
+        face = cv2.convertScaleAbs(
+            g, alpha=1.2, beta=-15
+        )
+        world = cv2.add(
+            cv2.multiply(face, spot, scale=1 / 255.0),
+            cv2.multiply(
+                world, 255 - spot, scale=1 / 255.0
+            ),
+        )
+        rain = cv2.multiply(
+            rain, 255 - spot, scale=1 / 255.0
+        )
+    out = cv2.add(world, cv2.convertScaleAbs(
+        rain, alpha=0.9
+    ))
+    out = _apply_mask(out, _film_mask(h, w))
+    out = _grain(out, 18)
+    return _glitch(out, _rain_state(h, w)["rng"])
+
+
 LENS_FUNCS = {
+    "STEP OUT": lens_step_out,
     "CLASSIC": lens_classic,
     "REVEAL": lens_reveal,
     "FOCUS": lens_focus,
@@ -1122,6 +1343,13 @@ def find_all_events(data, cfg):
         ):
             e["person"] = f"P{pid}"
             events.append(e)
+        if cfg.get("masks", True):
+            for e in mask_events(
+                arr, data["times"], data["fidx"],
+                mu, sd,
+            ):
+                e["person"] = f"P{pid}"
+                events.append(e)
     events.sort(key=lambda e: e["start_s"])
     return events, zs
 
@@ -1131,7 +1359,11 @@ def _labels_at(i, pid, events, hold):
     for e in events:
         if e["person"] != f"P{pid}":
             continue
-        if e["start_f"] <= i <= e["end_f"] + hold:
+        if not e["start_f"] <= i <= e["end_f"] + hold:
+            continue
+        if e.get("kind") == "mask":
+            out.append(f"MASK: {e['au']}")
+        else:
             out.append(
                 f"{e['code']}  Z{e['peak_z']:.1f}"
                 f"  {e['dur_ms']}MS"
@@ -1362,6 +1594,11 @@ def flag_settings(live=False):
         "ACTION UNITS TO WATCH",
         AU_NAMES, default=DEFAULT_WATCH,
     )
+    masks = sb.toggle(
+        "MASK READER", value=True,
+        help="Hints of posed smiles and faces "
+             "held unusually still. Hints only.",
+    )
     cfg = {
         "faces": faces,
         "search": {"NORMAL": 1, "DEEP": 2,
@@ -1373,6 +1610,7 @@ def flag_settings(live=False):
         "min_ms": min_ms,
         "max_ms": max_ms,
         "watch": watch,
+        "masks": masks,
     }
     if not live:
         sb.markdown("### SPEED")
@@ -1467,10 +1705,11 @@ def show_results(res, cfg):
              "settings.")
     else:
         df["who"] = df["person"] + " " + df["code"]
+        df["size"] = df["peak_z"].clip(lower=2.0)
         st.markdown("### TIMELINE")
         fig = px.scatter(
             df, x="start_s", y="who",
-            size="peak_z", symbol="person",
+            size="size", symbol="person",
             hover_data=["dur_ms"],
             labels={"start_s": "SECONDS",
                     "who": "PERSON / ACTION UNIT"},
@@ -1765,6 +2004,14 @@ def page_about():
          "light all cause false flags.")
     note("Shortest spikes need 30+ fps video. "
          "Skipping frames can miss them.")
+    note("Mask reader: POSED SMILE? means the "
+         "mouth smiled but the cheeks didn't "
+         "lift. HELD STILL means the face moved "
+         "far less than its own baseline. Hints "
+         "only: this research is not settled.")
+    note("The STEP OUT lens is a look. It treats "
+         "every face the same and can't tell "
+         "anything about who a person is.")
     note("Only analyze people who agreed to it.")
 
 

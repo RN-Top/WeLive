@@ -99,7 +99,9 @@ TWILIO_AUTH_TOKEN = "your token"
   rooms.
 
 - **Lens**: how the glasses see the room.
-  CLASSIC (black and white), REVEAL (hard
+  STEP OUT (default: out of the matrix,
+  falling code rain and glitches, faces
+  lit), CLASSIC (black and white), REVEAL (hard
   ink, grain, scanlines), FOCUS (room goes
   dark, faces stay lit), EDGE (outlines),
   X-RAY (inverted), HEAT (heat-map colors)
@@ -113,6 +115,12 @@ TWILIO_AUTH_TOKEN = "your token"
 - **Spike length**: default 40-500 ms.
 - **Action units**: AU26 (jaw) is off by
   default because talking triggers it.
+- **Mask reader**: hints of masked
+  expressions. POSED SMILE? = the mouth
+  smiles but the cheeks don't lift.
+  HELD STILL = the face moves far less
+  than its own calm baseline. Hints only;
+  the research isn't settled.
 
 ## Limits
 
