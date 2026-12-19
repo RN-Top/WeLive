@@ -1982,12 +1982,16 @@ def resolve_link(url, beat=None):
     if low.endswith(IMAGE_EXT):
         return "image", url, False, None
     cache = st.session_state.setdefault(
-        "wl_links", {}
+        "wl_links_v2", {}
     )
     hit = cache.get(url)
-    if (hit and time.time() - hit[0] < 600
-            and os.path.exists(hit[1][3])):
-        return hit[1]
+    try:
+        if (time.time() - hit[0] < 600
+                and len(hit[1]) == 4
+                and os.path.exists(hit[1][3])):
+            return hit[1]
+    except (TypeError, IndexError):
+        pass
     cmd = ytdlp_cmd() + [
         "-J", "-f", YT_FORMAT, url,
     ]
