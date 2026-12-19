@@ -11,3 +11,4 @@ av
 twilio
 yt-dlp[default]
 deno
+faster-whisper

@@ -1754,7 +1754,7 @@ def draw_voice(img, voice, s):
 
 
 def draw_room(bgr, people, glasses, rec=False,
-              voice=None):
+              voice=None, caption=None):
     """Return a new frame with every person.
 
     people: list of dicts with id, pts,
@@ -1791,7 +1791,116 @@ def draw_room(bgr, people, glasses, rec=False,
                f"P{best['id']} READING")
     if voice is not None:
         draw_voice(img, voice, s)
+    if caption:
+        draw_caption(img, caption, s)
     return img
+
+
+# ==============================
+# SPEECH TO TEXT
+# ==============================
+# Whisper (tiny English) runs on the
+# server's CPU. The model (~75 MB)
+# downloads once on first use.
+
+@st.cache_resource(show_spinner=False)
+def whisper_model():
+    from faster_whisper import WhisperModel
+
+    return WhisperModel(
+        "tiny.en", device="cpu", compute_type="int8"
+    )
+
+
+def transcribe(path, max_s, prog=None):
+    """Words with times: [(start, end, text)].
+
+    Returns [] if there is no speech or the
+    model can't load.
+    """
+    try:
+        model = whisper_model()
+        segs, info = model.transcribe(
+            path, beam_size=1, vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        out = []
+        for seg in segs:
+            if seg.start > max_s:
+                break
+            out.append((
+                float(seg.start), float(seg.end),
+                seg.text.strip(),
+            ))
+            if prog:
+                prog.progress(
+                    min(seg.end / max(max_s, 1), 1.0),
+                    text="WRITING DOWN THE WORDS",
+                )
+        return out
+    except Exception:
+        return []
+
+
+def words_near(words, sec, before=3, after=3):
+    """What was said around a moment."""
+    near = [w[2] for w in words
+            if w[1] >= sec - before
+            and w[0] <= sec + after]
+    return " ".join(near)
+
+
+def caption_at(words, t):
+    for a, b, text in words:
+        if a <= t <= b:
+            return text
+    return None
+
+
+def draw_caption(img, text, s):
+    """Subtitle bar, bottom centre."""
+    # The on-screen font only has plain
+    # letters, so tidy quotes and accents.
+    swap = {"\u2019": "'", "\u2018": "'",
+            "\u201c": '"', "\u201d": '"',
+            "\u2014": "-", "\u2013": "-"}
+    for k, v in swap.items():
+        text = text.replace(k, v)
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text)
+    text = text.encode("ascii", "ignore").decode()
+    h, w = img.shape[:2]
+    th = max(1, int(2 * s))
+    scale = 0.65 * s
+    # Wrap to fit the width.
+    lines, line = [], ""
+    for word in text.split():
+        test = f"{line} {word}".strip()
+        (tw, _), _ = cv2.getTextSize(
+            test, FONT, scale, th
+        )
+        if tw > w * 0.8 and line:
+            lines.append(line)
+            line = word
+        else:
+            line = test
+    if line:
+        lines.append(line)
+    lines = lines[-2:]
+    (_, lh), _ = cv2.getTextSize("Ag", FONT, scale, th)
+    pad = int(8 * s)
+    y = h - int(16 * s) - len(lines) * (lh + pad)
+    for ln in lines:
+        (tw, _), _ = cv2.getTextSize(
+            ln, FONT, scale, th
+        )
+        x = (w - tw) // 2
+        cv2.rectangle(img, (x - pad, y - pad),
+                      (x + tw + pad, y + lh + pad),
+                      BLACK, -1)
+        cv2.putText(img, ln, (x, y + lh), FONT, scale,
+                    WHITE, th, cv2.LINE_AA)
+        y += lh + pad * 2
 
 
 # ==============================
@@ -1967,7 +2076,7 @@ def _labels_at(i, pid, events, hold):
 
 
 def render(path, data, events, cfg, glasses,
-           out_path, prog=None):
+           out_path, prog=None, words=()):
     """Pass 2: flags drawn on their own frames."""
     cap, fps, _ = open_video(path)
     writer = make_writer(out_path, fps)
@@ -2027,8 +2136,10 @@ def render(path, data, events, cfg, glasses,
                     hint = voice_face_check(p, voice)
                     if hint:
                         p["labels"].append(hint)
-        img = draw_room(bgr, people, glasses,
-                        voice=voice)
+        img = draw_room(
+            bgr, people, glasses, voice=voice,
+            caption=caption_at(words, i / fps),
+        )
         writer.append_data(
             cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         )
@@ -2322,6 +2433,13 @@ def flag_settings(live=False):
         cfg["max_s"] = sb.slider(
             "SECONDS TO ANALYZE", 5, 120, 30,
         )
+        cfg["transcribe"] = sb.toggle(
+            "WRITE DOWN THE WORDS", value=True,
+            help="Speech to text (Whisper), so "
+                 "each shift shows what was said. "
+                 "Adds time; first run downloads "
+                 "a small model.",
+        )
         cfg["step"] = sb.select_slider(
             "USE EVERY Nth FRAME",
             options=[1, 2, 3], value=1,
@@ -2382,8 +2500,17 @@ def run_upload(upload, cfg, glasses):
             bar.empty()
             st.error("NO CLEAR FACE FOUND IN THIS CLIP.")
             return None
+        words = []
+        if cfg.get("transcribe", True):
+            bar.progress(
+                0.0, text="LOADING SPEECH MODEL "
+                          "(FIRST TIME ~1 MIN)"
+            )
+            words = transcribe(
+                tmp_in.name, cfg["max_s"], bar
+            )
         render(tmp_in.name, data, events, cfg,
-               glasses, out_path, bar)
+               glasses, out_path, bar, words)
         bar.empty()
         with open(out_path, "rb") as f:
             video = f.read()
@@ -2395,6 +2522,7 @@ def run_upload(upload, cfg, glasses):
             "z": zs,
             "times": data["times"],
             "face_pct": with_face / frames,
+            "words": words,
         }
     finally:
         for p in (tmp_in.name, out_path):
@@ -2430,7 +2558,7 @@ def shift_moments(rows, top=5):
     order = np.argsort(total)[::-1]
     picks = []
     for sec in order:
-        if total[sec] < 2:
+        if total[sec] < 1:
             break
         if all(abs(sec - p) >= 5 for p in picks):
             picks.append(int(sec))
@@ -2471,17 +2599,49 @@ def show_shifts(res):
     if not moments:
         return
     st.markdown("### BIGGEST SHIFTS")
+    words = res.get("words") or []
     for sec, n, who in moments:
         c1, c2 = st.columns([3, 1])
+        said = words_near(words, sec)
         c1.markdown(
             f"**{sec // 60}:{sec % 60:02d}** · "
             f"{n} cues · {', '.join(who)}"
+            + (f"  \n_\"{said}\"_" if said else "")
         )
         if c2.button("PLAY", key=f"jump{sec}"):
             st.session_state["wl_jump"] = max(
                 0, sec - 3
             )
             st.rerun()
+
+
+def show_transcript(res):
+    words = res.get("words") or []
+    if not words:
+        return
+    length = float(res["times"][-1]) if len(
+        res["times"]) else 0.0
+    rows = shift_table(res["events"], length)
+    total = sum(rows.values()) if rows else None
+    lines = []
+    for a, b, text in words:
+        mark = ""
+        if total is not None:
+            lo, hi = int(a), int(b) + 1
+            if total[lo:hi].max(initial=0) >= 2:
+                mark = " ◆ SHIFT"
+        lines.append(
+            f"[{int(a) // 60}:{int(a) % 60:02d}] "
+            f"{text}{mark}"
+        )
+    with st.expander("TRANSCRIPT (◆ = SHIFT "
+                     "WHILE SAYING IT)"):
+        st.text("\n".join(lines))
+        st.download_button(
+            "DOWNLOAD TRANSCRIPT",
+            "\n".join(lines),
+            file_name="we_live_transcript.txt",
+        )
 
 
 def show_results(res, cfg):
@@ -2523,6 +2683,7 @@ def show_results(res, cfg):
             mime="text/csv",
         )
     show_shifts(res)
+    show_transcript(res)
     st.markdown("### ONE PERSON OVER TIME")
     pids = sorted(res["z"])
     c1, c2 = st.columns(2)

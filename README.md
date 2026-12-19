@@ -146,6 +146,13 @@ TWILIO_AUTH_TOKEN = "your token"
   second for each person and the voice,
   with the biggest shift moments and a
   PLAY button to replay each one.
+- **Write down the words** (Upload):
+  speech to text with Whisper (tiny,
+  English). Each big shift shows what was
+  being said, the video gets captions, and
+  the transcript marks lines said during a
+  shift. First run downloads a ~75 MB
+  model.
 - **Mask reader**: hints of masked
   expressions. POSED SMILE? = the mouth
   smiles but the cheeks don't lift.
