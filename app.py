@@ -1446,6 +1446,12 @@ class LiveProcessor:
         self.rec = False
         self.t0 = time.time()
         self.last_ms = -1
+        # Face-reading budget (sound player):
+        # skip the model on some frames when
+        # the server is too slow, and reuse
+        # the last result for drawing.
+        self.next_find = 0.0
+        self.last_people = []
 
     def set_cfg(self, cfg, glasses, rec=False):
         with self.lock:
@@ -1488,7 +1494,20 @@ class LiveProcessor:
                          self.last_ms + 1)
                 self.last_ms = ms
             t = ms / 1000.0
+            now = time.time()
+            if self.cfg.get("budget") and \
+                    now < self.next_find:
+                return draw_room(
+                    bgr, self.last_people,
+                    self.glasses, self.rec,
+                )
+            t_find = time.time()
             found = self.finder.find(rgb, ms)
+            if self.cfg.get("budget"):
+                # Let the model use at most about
+                # 40% of the time.
+                spent = time.time() - t_find
+                self.next_find = now + spent * 1.5
             cents = [f[0].mean(axis=0) for f in found]
             pids = self.ids.assign(cents, t)
             people = []
@@ -1510,6 +1529,7 @@ class LiveProcessor:
             for pid in list(self.trackers):
                 if pid not in self.ids.last:
                     del self.trackers[pid]
+            self.last_people = people
             return draw_room(
                 bgr, people, self.glasses, self.rec
             )
@@ -2430,9 +2450,11 @@ def stream_gate():
 # Picture AND sound together, so the
 # player streams like a video call.
 SOUND_FORMAT = (
-    "best[height<=720][protocol^=m3u8]"
+    "best[height<=480][protocol^=m3u8]"
     "[acodec!=none]"
-    "/b[height<=720][acodec!=none][vcodec!=none]"
+    "/b[height<=480][acodec!=none][vcodec!=none]"
+    "/best[height<=720][protocol^=m3u8]"
+    "[acodec!=none]"
     "/b[acodec!=none][vcodec!=none]/b"
 )
 
@@ -2579,6 +2601,10 @@ def _browse(url, cfg, glasses, record, path,
     # the free server.
     cfg = dict(cfg, detail=min(cfg["detail"], 640))
     if sound:
+        # Lighter work so the picture keeps
+        # up with the sound.
+        cfg = dict(cfg, detail=min(cfg["detail"], 480),
+                   budget=True)
         # The sound player keeps running
         # across page reruns, so it keeps
         # one face model per link.
