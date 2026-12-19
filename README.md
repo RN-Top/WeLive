@@ -4,7 +4,7 @@ LOOK CLOSER. A Streamlit app that flags
 brief facial movements (possible
 micro-expressions) in video from camera
 glasses, a computer webcam or a phone
-camera. Tracks up to six people at once,
+camera. Tracks up to ten people at once,
 each against their own calm baseline.
 
 These are movement flags, not a lie
@@ -86,8 +86,13 @@ TWILIO_AUTH_TOKEN = "your token"
 
 ## Settings (sidebar)
 
-- **People to track**: 1 to 6. More
+- **People to track**: 1 to 10. More
   people runs slower.
+- **Face search**: NORMAL looks at the
+  whole picture. DEEP and DEEPER also
+  zoom into a 2x2 or 3x3 grid to find
+  small, far-away faces. Much slower,
+  so best for uploaded clips.
 - **Picture detail**: higher finds
   smaller faces farther away.
 - **Low-light boost**: brightens dark

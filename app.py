@@ -244,6 +244,111 @@ def detect_all(landmarker, rgb, ts_ms):
     return out
 
 
+def make_tile_landmarker(path):
+    """Still-image landmarker for zoomed tiles."""
+    base = mpp.BaseOptions(model_asset_path=path)
+    opts = vision.FaceLandmarkerOptions(
+        base_options=base,
+        running_mode=vision.RunningMode.IMAGE,
+        output_face_blendshapes=True,
+        num_faces=3,
+        min_face_detection_confidence=0.4,
+        min_face_presence_confidence=0.4,
+    )
+    return vision.FaceLandmarker.create_from_options(
+        opts
+    )
+
+
+def _tile_faces(lm, rgb, grid):
+    """Zoom into a grid of overlapping tiles.
+
+    Small faces far away fill more of a
+    tile, so the model can find them.
+    """
+    h, w = rgb.shape[:2]
+    tw = int(w / grid * 1.3)
+    th = int(h / grid * 1.3)
+    out = []
+    for r in range(grid):
+        for c in range(grid):
+            x0 = min(int(c * w / grid), w - tw)
+            y0 = min(int(r * h / grid), h - th)
+            x0, y0 = max(0, x0), max(0, y0)
+            tile = rgb[y0:y0 + th, x0:x0 + tw]
+            img = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=np.ascontiguousarray(tile),
+            )
+            res = lm.detect(img)
+            for k, face in enumerate(res.face_landmarks):
+                pts = np.array(
+                    [[(x0 + p.x * tw) / w,
+                      (y0 + p.y * th) / h]
+                     for p in face],
+                    dtype=np.float32,
+                )
+                shapes = {}
+                if k < len(res.face_blendshapes):
+                    for cat in res.face_blendshapes[k]:
+                        shapes[cat.category_name] = \
+                            cat.score
+                out.append((pts, shapes))
+    return out
+
+
+def _same_face(a, b):
+    """True if two point sets are one face."""
+    ca, cb = a.mean(axis=0), b.mean(axis=0)
+    size = a[:, 0].max() - a[:, 0].min()
+    return np.hypot(*(ca - cb)) < max(size * 0.5, 0.02)
+
+
+class FaceFinder:
+    """Finds faces, with optional deep search.
+
+    search 1 = whole frame only.
+    search 2 or 3 = also zoom into a 2x2
+    or 3x3 grid of tiles (slower).
+    """
+
+    def __init__(self, path, faces, search):
+        self.path = path
+        self.faces = faces
+        self.search = search
+        self.lm = make_landmarker(path, faces)
+        self.tiles = None
+        if search > 1:
+            self.tiles = make_tile_landmarker(path)
+
+    def matches(self, faces, search):
+        return (faces == self.faces
+                and search == self.search)
+
+    def find(self, rgb, ts_ms):
+        found = detect_all(self.lm, rgb, ts_ms)
+        if self.tiles is not None:
+            extra = _tile_faces(
+                self.tiles, rgb, self.search
+            )
+            for pts, shapes in extra:
+                if any(_same_face(pts, f[0])
+                       for f in found):
+                    continue
+                found.append((pts, shapes))
+        # Biggest faces first, up to the limit.
+        found.sort(
+            key=lambda f: -(f[0][:, 0].max()
+                            - f[0][:, 0].min())
+        )
+        return found[:self.faces]
+
+    def close(self):
+        self.lm.close()
+        if self.tiles is not None:
+            self.tiles.close()
+
+
 class FaceIDs:
     """Gives each face a steady number.
 
@@ -940,7 +1045,9 @@ def analyze(path, mpath, cfg, prog=None):
     table per person.
     """
     cap, fps, n = open_video(path)
-    lm = make_landmarker(mpath, cfg["faces"])
+    finder = FaceFinder(
+        mpath, cfg["faces"], cfg["search"]
+    )
     ids = FaceIDs()
     limit = int(cfg["max_s"] * fps)
     if n > 0:
@@ -959,7 +1066,7 @@ def analyze(path, mpath, cfg, prog=None):
                 bgr = boost(bgr)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             t = i / fps
-            found = detect_all(lm, rgb, t * 1000)
+            found = finder.find(rgb, t * 1000)
             cents = [f[0].mean(axis=0) for f in found]
             pids = ids.assign(cents, t)
             k = len(times)
@@ -978,7 +1085,7 @@ def analyze(path, mpath, cfg, prog=None):
                 text=f"READING FACES  {i}/{limit}",
             )
     cap.release()
-    lm.close()
+    finder.close()
     rows = {}
     for pid, got in seen.items():
         arr = np.full(
@@ -1093,8 +1200,9 @@ class LiveProcessor:
         self.lock = threading.Lock()
         self.mpath = mpath
         self.cfg = dict(cfg)
-        self.faces = cfg["faces"]
-        self.lm = make_landmarker(mpath, self.faces)
+        self.finder = FaceFinder(
+            mpath, cfg["faces"], cfg["search"]
+        )
         self.ids = FaceIDs()
         self.trackers = {}
         self.glasses = dict(DEFAULT_LENS)
@@ -1109,11 +1217,11 @@ class LiveProcessor:
             self.rec = rec
             for tr in self.trackers.values():
                 tr.set_cfg(cfg)
-            if cfg["faces"] != self.faces:
-                self.lm.close()
-                self.faces = cfg["faces"]
-                self.lm = make_landmarker(
-                    self.mpath, self.faces
+            f, sr = cfg["faces"], cfg["search"]
+            if not self.finder.matches(f, sr):
+                self.finder.close()
+                self.finder = FaceFinder(
+                    self.mpath, f, sr
                 )
 
     def reset(self):
@@ -1136,7 +1244,7 @@ class LiveProcessor:
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             ms = self._stamp()
             t = ms / 1000.0
-            found = detect_all(self.lm, rgb, ms)
+            found = self.finder.find(rgb, ms)
             cents = [f[0].mean(axis=0) for f in found]
             pids = self.ids.assign(cents, t)
             people = []
@@ -1212,8 +1320,17 @@ def flag_settings(live=False):
     glasses = {"lens": lens, "strength": strength}
     sb.markdown("### THE ROOM")
     faces = sb.slider(
-        "PEOPLE TO TRACK", 1, 6, 4,
+        "PEOPLE TO TRACK", 1, 10, 6,
         help="More people = slower.",
+    )
+    search = sb.select_slider(
+        "FACE SEARCH",
+        options=["NORMAL", "DEEP", "DEEPER"],
+        value="NORMAL",
+        help="DEEP and DEEPER zoom into parts "
+             "of the picture to find small, "
+             "far-away faces. Much slower: "
+             "best for uploaded clips.",
     )
     detail = sb.select_slider(
         "PICTURE DETAIL",
@@ -1247,6 +1364,8 @@ def flag_settings(live=False):
     )
     cfg = {
         "faces": faces,
+        "search": {"NORMAL": 1, "DEEP": 2,
+                   "DEEPER": 3}[search],
         "detail": detail,
         "boost": boost_on,
         "base_s": base_s,
@@ -1278,7 +1397,7 @@ def page_home():
     st.markdown(
         "Brief facial movements, flagged "
         "against each person's own calm "
-        "baseline. Tracks up to six people "
+        "baseline. Tracks up to ten people "
         "in the room at once. Pick a mode "
         "in the sidebar."
     )
@@ -1623,7 +1742,7 @@ def page_about():
 1. **Frames** come from a clip, a computer
    or phone camera, or the glasses' stream.
 2. **Face tracking**: MediaPipe finds up to
-   six faces, each with 478 points and 52
+   ten faces, each with 478 points and 52
    movement scores (blendshapes) per frame.
    Each face keeps a number (P1, P2...).
 3. **Action Units**: scores are grouped
