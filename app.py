@@ -987,6 +987,300 @@ def _read_event(key, k0, k1, times, fidx):
 
 
 # ==============================
+# VOICE READ
+# ==============================
+# Voice cues measured against the
+# speaker's own normal voice. A higher
+# pitch is one of the few cues with some
+# research support, but none of these
+# proves lying (DePaulo et al., 2003).
+
+VOICE_TENSE = ("PITCH JUMP", "PITCH UP", "LOUDER")
+JAW = AU_NAMES.index("AU26 JAW DROP")
+
+
+def to_16k(samples, sr):
+    """Mono float audio at about 16 kHz."""
+    x = np.asarray(samples, dtype=np.float32)
+    k = max(1, int(round(sr / 16000)))
+    if k > 1:
+        n = len(x) // k * k
+        x = x[:n].reshape(-1, k).mean(axis=1)
+    return x
+
+
+def audio_frame_to_mono(frame):
+    """av.AudioFrame -> (float mono, rate)."""
+    a = frame.to_ndarray()
+    if a.dtype.kind in "iu":
+        a = a.astype(np.float32) / 32768.0
+    else:
+        a = a.astype(np.float32)
+    ch = len(frame.layout.channels)
+    if frame.format.is_planar:
+        a = a.mean(axis=0)
+    else:
+        a = a.reshape(-1, ch).mean(axis=1)
+    return a, frame.sample_rate
+
+
+class VoiceReader:
+    """Reads one voice, 20 ms at a time.
+
+    state(): pitch (Hz), level (0-1),
+    speaking, and active flags.
+    """
+
+    SR = 16000
+    WIN = 640
+    HOP = 320
+
+    def __init__(self, base_s=10):
+        self.lock = threading.Lock()
+        self.base_s = base_s
+        self.buf = np.zeros(0, np.float32)
+        self.t = 0.0
+        self.noise = -60.0
+        self.frames = []
+        self.sylls = []
+        self.pauses = []
+        self.prev = [-90.0, -90.0]
+        self.last_syll = -1.0
+        self.last_voiced = None
+        self.pause_start = None
+        self.speech_s = 0.0
+        self.ready = False
+        self.held = {}
+        self.pitch = None
+        self.level = 0.0
+        self.speaking = False
+
+    def feed(self, samples, sr):
+        x = to_16k(samples, sr)
+        with self.lock:
+            self.buf = np.concatenate([self.buf, x])
+            while len(self.buf) >= self.WIN:
+                self._frame(self.buf[:self.WIN])
+                self.buf = self.buf[self.HOP:]
+                self.t += self.HOP / self.SR
+
+    def state(self):
+        with self.lock:
+            flags = [f for f, t in self.held.items()
+                     if self.t - t <= 1.5]
+            return {
+                "pitch": self.pitch,
+                "level": self.level,
+                "speaking": self.speaking,
+                "flags": flags,
+                "ready": self.ready,
+                "t": self.t,
+            }
+
+    def _pitch(self, w):
+        w = (w - w.mean()) * np.hanning(len(w))
+        n = len(w)
+        spec = np.fft.rfft(w, 2 * n)
+        r = np.fft.irfft(spec * np.conj(spec))[:n]
+        if r[0] <= 0:
+            return None
+        lo, hi = self.SR // 400, self.SR // 70
+        lag = lo + int(np.argmax(r[lo:hi]))
+        if r[lag] / r[0] < 0.35:
+            return None
+        return self.SR / lag
+
+    def _frame(self, w):
+        t = self.t
+        rms = float(np.sqrt(np.mean(w * w)))
+        db = 20 * np.log10(rms + 1e-9)
+        if db < self.noise + 6:
+            self.noise = 0.98 * self.noise + 0.02 * db
+        voiced = db > self.noise + 12
+        f0 = self._pitch(w) if voiced else None
+        self.level = float(np.clip((db + 60) / 60, 0, 1))
+        self.speaking = voiced
+        if f0:
+            self.pitch = f0
+        # Syllables: loudness peaks.
+        p0, p1 = self.prev
+        if (p1 > p0 and p1 >= db
+                and p1 > self.noise + 15
+                and t - self.last_syll > 0.1):
+            self.sylls.append(t)
+            self.last_syll = t
+        self.prev = [p1, db]
+        # Pauses between speech.
+        if voiced:
+            if self.pause_start is not None:
+                gap = t - self.pause_start
+                self.pauses.append(gap)
+                if self.ready and gap >= self.pause_thr:
+                    self.held["LONG PAUSE"] = t
+            self.pause_start = None
+            self.last_voiced = t
+            self.speech_s += self.HOP / self.SR
+        elif (self.pause_start is None
+              and self.last_voiced is not None):
+            self.pause_start = t
+        self.frames.append((t, db, f0, voiced))
+        while self.frames and t - self.frames[0][0] > 6:
+            self.frames.pop(0)
+        self.sylls = [s for s in self.sylls if t - s <= 6
+                      or not self.ready]
+        if not self.ready:
+            self._calibrate(t)
+        else:
+            self._flags(t)
+
+    def _calibrate(self, t):
+        if self.speech_s < self.base_s:
+            self.base_frames = getattr(
+                self, "base_frames", []
+            )
+            self.base_frames.append(self.frames[-1])
+            return
+        fr = self.base_frames
+        semis = [12 * np.log2(f / 100) for _, _, f, _
+                 in fr if f]
+        dbs = [d for _, d, _, v in fr if v]
+        if len(semis) < 20 or not dbs:
+            self.speech_s = 0.0
+            self.base_frames = []
+            return
+        self.base_semi = float(np.median(semis))
+        self.base_db = float(np.median(dbs))
+        self.base_rate = len(self.sylls) / max(
+            self.speech_s, 1.0
+        )
+        gaps = [g for g in self.pauses if g > 0.1]
+        p95 = float(np.percentile(gaps, 95)) if gaps \
+            else 0.8
+        self.pause_thr = max(1.2, p95 * 1.5)
+        self.base_frames = []
+        self.ready = True
+
+    def _flags(self, t):
+        def recent(sec):
+            return [f for f in self.frames
+                    if t - f[0] <= sec]
+        semis = [12 * np.log2(f / 100) for _, _, f, _
+                 in recent(0.4) if f]
+        if (len(semis) >= 5 and np.median(semis)
+                > self.base_semi + 4):
+            self.held["PITCH JUMP"] = t
+        win = recent(3.0)
+        semis = [12 * np.log2(f / 100) for _, _, f, _
+                 in win if f]
+        if (len(semis) >= 50 and np.median(semis)
+                > self.base_semi + 2.5):
+            self.held["PITCH UP"] = t
+        dbs = [d for _, d, _, v in win if v]
+        if (len(dbs) >= 50
+                and np.median(dbs) > self.base_db + 6):
+            self.held["LOUDER"] = t
+        win4 = recent(4.0)
+        talk = sum(1 for f in win4 if f[3]) * \
+            self.HOP / self.SR
+        if talk >= 1.5 and self.base_rate > 0:
+            rate = sum(1 for s in self.sylls
+                       if t - s <= 4) / talk
+            if rate > 1.4 * self.base_rate:
+                self.held["TALKING FASTER"] = t
+            elif rate < 0.6 * self.base_rate:
+                self.held["TALKING SLOWER"] = t
+
+
+def voice_events(path, fps, base_s):
+    """Read the voice of a whole clip.
+
+    Returns events with frame numbers, or
+    [] if the clip has no sound.
+    """
+    try:
+        c = av.open(path)
+    except Exception:
+        return []
+    if not c.streams.audio:
+        c.close()
+        return []
+    vr = VoiceReader(base_s)
+    rs = av.AudioResampler(
+        format="flt", layout="mono", rate=16000
+    )
+    open_, events = {}, []
+
+    def step():
+        st_ = vr.state()
+        now = st_["t"]
+        active = set(st_["flags"])
+        for name in list(open_):
+            if name not in active:
+                t0 = open_.pop(name)
+                events.append(_voice_event(
+                    name, t0, now, fps
+                ))
+        for name in active:
+            open_.setdefault(name, now)
+
+    try:
+        for frame in c.decode(audio=0):
+            for f in rs.resample(frame):
+                vr.feed(f.to_ndarray()[0], 16000)
+                step()
+    except av.error.FFmpegError:
+        pass
+    finally:
+        c.close()
+    now = vr.state()["t"]
+    for name, t0 in open_.items():
+        events.append(_voice_event(name, t0, now, fps))
+    return events
+
+
+def _voice_event(name, t0, t1, fps):
+    return {
+        "kind": "voice",
+        "person": "VOICE",
+        "au": name,
+        "code": "VOICE",
+        "start_s": round(float(t0), 3),
+        "dur_ms": int((t1 - t0) * 1000),
+        "peak_z": 0.0,
+        "start_f": int(t0 * fps),
+        "end_f": int(t1 * fps),
+    }
+
+
+def pick_speaker(jaw_hist):
+    """Whose mouth moves most right now."""
+    best, spread = None, 0.03
+    for pid, vals in jaw_hist.items():
+        if len(vals) >= 5:
+            s = float(np.std(vals))
+            if s > spread:
+                best, spread = pid, s
+    return best
+
+
+def voice_face_check(person, voice):
+    """Flag a tense voice on a calm face."""
+    if not voice or not person:
+        return None
+    tense = any(f in VOICE_TENSE
+                for f in voice.get("flags", []))
+    if not tense:
+        return None
+    if person.get("looks") == "HAPPY":
+        return "MISMATCH: SMILE, TENSE VOICE"
+    face_hot = [x for x in person.get("labels", [])
+                if not x.startswith("MISMATCH")]
+    if not face_hot and not person.get("looks"):
+        return "MISMATCH: CALM FACE, TENSE VOICE"
+    return None
+
+
+# ==============================
 # OVERLAY
 # ==============================
 
@@ -1410,6 +1704,8 @@ def draw_person(img, p, s):
         name = f"{name} BASELINE {secs}"
     elif p.get("looks"):
         name = f"{name} / LOOKS {p['looks']}"
+    if p.get("speaking"):
+        name = f"{name} / TALKING"
     tag(img, name, box[0], box[1] - 2, s)
     y = box[3] + m
     for lab in labels[:5]:
@@ -1418,7 +1714,47 @@ def draw_person(img, p, s):
         y = text_bar(img, lab, box[0], y, s) + 2
 
 
-def draw_room(bgr, people, glasses, rec=False):
+def draw_voice(img, voice, s):
+    """Voice panel, top right."""
+    h, w = img.shape[:2]
+    m = int(10 * s)
+    if voice.get("pitch") and voice.get("speaking"):
+        head = f"VOICE {int(voice['pitch'])}HZ"
+    else:
+        head = "VOICE"
+    if not voice.get("ready"):
+        head += "  LEARNING"
+    (tw, _), _ = cv2.getTextSize(
+        head, FONT, 0.7 * s, max(1, int(2 * s))
+    )
+    x = w - tw - int(16 * s) - m
+    y = text_bar(img, head, x, m, s)
+    if voice.get("level", 0) > 0:
+        bw = int(120 * s)
+        bh = int(8 * s)
+        y += int(6 * s)
+        x2 = w - m - bw
+        cv2.rectangle(img, (x2, y),
+                      (x2 + bw, y + bh), BLACK, -1)
+        cv2.rectangle(img, (x2, y),
+                      (x2 + bw, y + bh), WHITE, 1)
+        fw = int(bw * voice["level"])
+        cv2.rectangle(img, (x2, y),
+                      (x2 + fw, y + bh), WHITE, -1)
+        y += bh
+    y += int(6 * s)
+    for flag in voice.get("flags", [])[:4]:
+        label = flag
+        (tw, _), _ = cv2.getTextSize(
+            label, FONT, 0.7 * s, max(1, int(2 * s))
+        )
+        y = text_bar(img, label,
+                     w - tw - int(16 * s) - m,
+                     y, s) + 2
+
+
+def draw_room(bgr, people, glasses, rec=False,
+              voice=None):
     """Return a new frame with every person.
 
     people: list of dicts with id, pts,
@@ -1453,6 +1789,8 @@ def draw_room(bgr, people, glasses, rec=False):
     if best is not None:
         meters(img, best["top"], s,
                f"P{best['id']} READING")
+    if voice is not None:
+        draw_voice(img, voice, s)
     return img
 
 
@@ -1636,6 +1974,9 @@ def render(path, data, events, cfg, glasses,
     hold = int(fps * 0.6)
     fidx = data["fidx"]
     total = data["total"]
+    voice_evs = [e for e in events
+                 if e.get("kind") == "voice"]
+    has_voice = bool(cfg.get("voice", True))
     k = 0
     here = []
     for i in range(total):
@@ -1660,7 +2001,34 @@ def render(path, data, events, cfg, glasses,
                 ),
                 "looks": _looks_at(i, pid, events),
             })
-        img = draw_room(bgr, people, glasses)
+        voice = None
+        if has_voice:
+            voice = {
+                "ready": True,
+                "speaking": False,
+                "level": 0.0,
+                "pitch": None,
+                "flags": [
+                    e["au"] for e in voice_evs
+                    if e["start_f"] <= i
+                    <= e["end_f"] + hold
+                ],
+            }
+            jaws = {}
+            for pid, _ in here:
+                arr = data["rows"].get(pid)
+                if arr is not None and k > 0:
+                    col = arr[max(0, k - 15):k, JAW]
+                    jaws[pid] = col[~np.isnan(col)]
+            talker = pick_speaker(jaws)
+            for p in people:
+                if p["id"] == talker:
+                    p["speaking"] = True
+                    hint = voice_face_check(p, voice)
+                    if hint:
+                        p["labels"].append(hint)
+        img = draw_room(bgr, people, glasses,
+                        voice=voice)
         writer.append_data(
             cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         )
@@ -1705,6 +2073,8 @@ class LiveProcessor:
         # the last result for drawing.
         self.next_find = 0.0
         self.last_people = []
+        self.voice = VoiceReader(cfg["base_s"])
+        self.jaw = {}
 
     def set_cfg(self, cfg, glasses, rec=False):
         with self.lock:
@@ -1753,6 +2123,7 @@ class LiveProcessor:
                 return draw_room(
                     bgr, self.last_people,
                     self.glasses, self.rec,
+                    self._voice_state(),
                 )
             t_find = time.time()
             found = self.finder.find(rgb, ms)
@@ -1769,10 +2140,13 @@ class LiveProcessor:
                 if tr is None:
                     tr = LiveTracker(AU_NAMES, self.cfg)
                     self.trackers[pid] = tr
+                row = au_row(shapes)
                 status, labels = tr.update(
-                    t, au_row(shapes),
-                    read_extras(shapes),
+                    t, row, read_extras(shapes),
                 )
+                jaw = self.jaw.setdefault(pid, [])
+                jaw.append(float(row[JAW]))
+                del jaw[:-15]
                 people.append({
                     "id": pid,
                     "pts": pts,
@@ -1784,10 +2158,37 @@ class LiveProcessor:
             for pid in list(self.trackers):
                 if pid not in self.ids.last:
                     del self.trackers[pid]
+            for pid in list(self.jaw):
+                if pid not in self.trackers:
+                    del self.jaw[pid]
+            voice = self._voice_state()
+            talker = pick_speaker(self.jaw)
+            for p in people:
+                if p["id"] == talker:
+                    p["speaking"] = True
+                    hint = voice_face_check(p, voice)
+                    if hint:
+                        p["labels"] = p["labels"] + [hint]
             self.last_people = people
             return draw_room(
-                bgr, people, self.glasses, self.rec
+                bgr, people, self.glasses, self.rec,
+                voice,
             )
+
+    def _voice_state(self):
+        """Voice panel, only once sound arrives
+        and while the voice read is on."""
+        if not self.cfg.get("voice", True):
+            return None
+        st_ = self.voice.state()
+        return st_ if st_["t"] > 0 else None
+
+    def hear(self, frame):
+        """Feed one audio frame (sound player)."""
+        if not self.cfg.get("voice", True):
+            return
+        mono, sr = audio_frame_to_mono(frame)
+        self.voice.feed(mono, sr)
 
 
 # ==============================
@@ -1881,6 +2282,14 @@ def flag_settings(live=False):
         "ACTION UNITS TO WATCH",
         AU_NAMES, default=DEFAULT_WATCH,
     )
+    voice_on = sb.toggle(
+        "VOICE READ", value=True,
+        help="Pitch jumps, raised pitch, louder, "
+             "long pauses, faster or slower "
+             "talking, against the speaker's own "
+             "normal voice. Needs sound: Upload "
+             "or Browser with SOUND.",
+    )
     deep = sb.toggle(
         "DEEP READ", value=True,
         help="Expression read (FACS emotions), "
@@ -1906,6 +2315,7 @@ def flag_settings(live=False):
         "watch": watch,
         "masks": masks,
         "deep": deep,
+        "voice": voice_on,
     }
     if not live:
         sb.markdown("### SPEED")
@@ -1962,6 +2372,12 @@ def run_upload(upload, cfg, glasses):
         mpath = model_path()
         data = analyze(tmp_in.name, mpath, cfg, bar)
         events, zs = find_all_events(data, cfg)
+        if cfg.get("voice", True):
+            bar.progress(0.0, text="READING THE VOICE")
+            events += voice_events(
+                tmp_in.name, data["fps"], cfg["base_s"]
+            )
+            events.sort(key=lambda e: e["start_s"])
         if not zs:
             bar.empty()
             st.error("NO CLEAR FACE FOUND IN THIS CLIP.")
@@ -1986,9 +2402,93 @@ def run_upload(upload, cfg, glasses):
                 os.remove(p)
 
 
+def shift_table(events, length):
+    """Cues per second, face and voice.
+
+    Every cue counts once for each second it
+    is active. 'looks' reads don't count:
+    an expression isn't a shift by itself.
+    """
+    secs = int(np.ceil(length)) + 1
+    rows = {}
+    for e in events:
+        if e.get("kind") == "looks":
+            continue
+        who = e["person"]
+        a = int(e["start_s"])
+        b = int(e["start_s"] + e["dur_ms"] / 1000)
+        line = rows.setdefault(who, np.zeros(secs))
+        line[a:min(b, secs - 1) + 1] += 1
+    return rows
+
+
+def shift_moments(rows, top=5):
+    """Biggest shift seconds, spread out."""
+    if not rows:
+        return []
+    total = sum(rows.values())
+    order = np.argsort(total)[::-1]
+    picks = []
+    for sec in order:
+        if total[sec] < 2:
+            break
+        if all(abs(sec - p) >= 5 for p in picks):
+            picks.append(int(sec))
+        if len(picks) == top:
+            break
+    out = []
+    for sec in sorted(picks):
+        who = [w for w, line in rows.items()
+               if line[sec] > 0]
+        out.append((sec, int(total[sec]), who))
+    return out
+
+
+def show_shifts(res):
+    length = float(res["times"][-1]) if len(
+        res["times"]) else 0.0
+    rows = shift_table(res["events"], length)
+    if not rows:
+        return
+    st.markdown("### SHIFT TIMELINE")
+    note("How many face and voice cues are "
+         "active each second. Peaks are where "
+         "someone shifts from their baseline. "
+         "Play from a peak to hear what they "
+         "were talking about.")
+    df = pd.DataFrame({
+        who: line for who, line in rows.items()
+    })
+    df["SECOND"] = np.arange(len(df))
+    long = df.melt("SECOND", var_name="WHO",
+                   value_name="CUES")
+    fig = px.line(long, x="SECOND", y="CUES",
+                  line_dash="WHO")
+    fig = style_fig(fig)
+    fig.update_traces(line_color="#ffffff")
+    st.plotly_chart(fig, width="stretch")
+    moments = shift_moments(rows)
+    if not moments:
+        return
+    st.markdown("### BIGGEST SHIFTS")
+    for sec, n, who in moments:
+        c1, c2 = st.columns([3, 1])
+        c1.markdown(
+            f"**{sec // 60}:{sec % 60:02d}** · "
+            f"{n} cues · {', '.join(who)}"
+        )
+        if c2.button("PLAY", key=f"jump{sec}"):
+            st.session_state["wl_jump"] = max(
+                0, sec - 3
+            )
+            st.rerun()
+
+
 def show_results(res, cfg):
     st.markdown("### THE REVEAL")
-    st.video(res["video"])
+    st.video(res["video"],
+             start_time=st.session_state.get(
+                 "wl_jump", 0))
     m1, m2, m3 = st.columns(3)
     m1.metric("PEOPLE", len(res["z"]))
     m2.metric("FLAGS", len(res["events"]))
@@ -2022,6 +2522,7 @@ def show_results(res, cfg):
             file_name="we_live_flags.csv",
             mime="text/csv",
         )
+    show_shifts(res)
     st.markdown("### ONE PERSON OVER TIME")
     pids = sorted(res["z"])
     c1, c2 = st.columns(2)
@@ -2058,6 +2559,7 @@ def page_upload():
          "right after it is read.")
     ready = bool(up and consent)
     if st.button("ANALYZE", disabled=not ready):
+        st.session_state["wl_jump"] = 0
         st.session_state["wl_result"] = run_upload(
             up, cfg, glasses
         )
@@ -2796,6 +3298,13 @@ def _sound_play(url, kind, live, info, proc,
             out, format="bgr24"
         )
 
+    def hear(frame):
+        try:
+            proc.hear(frame)
+        except Exception:
+            pass
+        return frame
+
     def recorder():
         return MediaRecorder(path, format="mp4")
 
@@ -2819,6 +3328,7 @@ def _sound_play(url, kind, live, info, proc,
         desired_playing_state=True,
         player_factory=factory,
         video_frame_callback=callback,
+        audio_frame_callback=hear,
         async_processing=True,
         out_recorder_factory=(
             recorder if record else None
@@ -3018,6 +3528,15 @@ def page_about():
          "stress, effort or feeling, but only "
          "weakly to lying. Treat them as moments "
          "to look closer, not verdicts.")
+    note("Voice read: learns each speaker's "
+         "normal voice first, then flags PITCH "
+         "JUMP, PITCH UP, LOUDER, LONG PAUSE, "
+         "TALKING FASTER or SLOWER. TALKING marks "
+         "whose mouth is moving. MISMATCH means a "
+         "tense voice on a calm or smiling face. "
+         "Raised pitch has some research support "
+         "as a stress cue; none of these proves "
+         "lying.")
     note("The STEP OUT lens is a look. It treats "
          "every face the same and can't tell "
          "anything about who a person is.")

@@ -134,6 +134,18 @@ TWILIO_AUTH_TOKEN = "your token"
   expressions. Each is measured against
   that person's own baseline. Cues for a
   closer look, not lie verdicts.
+- **Voice read**: learns the speaker's
+  normal voice, then flags pitch jumps,
+  raised pitch, louder, long pauses and
+  faster or slower talking. Marks who is
+  TALKING and flags MISMATCH when a tense
+  voice comes with a calm or smiling face.
+  Works in Upload and in Browser with
+  SOUND on.
+- **Shift timeline** (Upload): cues per
+  second for each person and the voice,
+  with the biggest shift moments and a
+  PLAY button to replay each one.
 - **Mask reader**: hints of masked
   expressions. POSED SMILE? = the mouth
   smiles but the cheeks don't lift.
