@@ -179,28 +179,46 @@ def model_path():
     return MODEL_PATH
 
 
-def make_landmarker(path):
+def make_landmarker(path, faces=4):
     """One landmarker per video or live feed.
 
     VIDEO mode needs timestamps that
     always go up, so never share one
     landmarker between two videos.
+    Lower confidences help it catch
+    smaller faces across a room.
     """
     base = mpp.BaseOptions(model_asset_path=path)
     opts = vision.FaceLandmarkerOptions(
         base_options=base,
         running_mode=vision.RunningMode.VIDEO,
         output_face_blendshapes=True,
-        num_faces=1,
+        num_faces=int(faces),
+        min_face_detection_confidence=0.35,
+        min_face_presence_confidence=0.35,
+        min_tracking_confidence=0.35,
     )
     return vision.FaceLandmarker.create_from_options(
         opts
     )
 
 
-def detect(landmarker, rgb, ts_ms):
-    """Return (points, blendshapes) or (None, None).
+def boost(bgr):
+    """Low-light boost: brighten the shadows."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    lum, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(
+        clipLimit=2.5, tileGridSize=(8, 8)
+    )
+    lum = clahe.apply(lum)
+    lab = cv2.merge((lum, a, b))
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
+
+def detect_all(landmarker, rgb, ts_ms):
+    """Every face in the frame.
+
+    Returns list of (points, blendshapes).
     points: array (478, 2), values 0 to 1.
     blendshapes: dict name -> score.
     """
@@ -212,17 +230,64 @@ def detect(landmarker, rgb, ts_ms):
     res = landmarker.detect_for_video(
         img, int(ts_ms)
     )
-    if not res.face_landmarks:
-        return None, None
-    pts = np.array(
-        [[p.x, p.y] for p in res.face_landmarks[0]],
-        dtype=np.float32,
-    )
-    shapes = {}
-    if res.face_blendshapes:
-        for c in res.face_blendshapes[0]:
-            shapes[c.category_name] = c.score
-    return pts, shapes
+    out = []
+    for k, face in enumerate(res.face_landmarks):
+        pts = np.array(
+            [[p.x, p.y] for p in face],
+            dtype=np.float32,
+        )
+        shapes = {}
+        if k < len(res.face_blendshapes):
+            for c in res.face_blendshapes[k]:
+                shapes[c.category_name] = c.score
+        out.append((pts, shapes))
+    return out
+
+
+class FaceIDs:
+    """Gives each face a steady number.
+
+    Matches faces frame to frame by where
+    they are. A person gone for more than
+    a moment gets a new number.
+    """
+
+    def __init__(self, max_jump=0.15, forget_s=1.5):
+        self.max_jump = max_jump
+        self.forget_s = forget_s
+        self.next_id = 1
+        self.last = {}
+
+    def assign(self, centers, t):
+        self.last = {
+            k: v for k, v in self.last.items()
+            if t - v[2] <= self.forget_s
+        }
+        pairs = []
+        for i, c in enumerate(centers):
+            for k, v in self.last.items():
+                d = float(np.hypot(c[0] - v[0],
+                                   c[1] - v[1]))
+                pairs.append((d, i, k))
+        pairs.sort()
+        ids = [None] * len(centers)
+        used = set()
+        for d, i, k in pairs:
+            if d > self.max_jump:
+                break
+            if ids[i] is not None or k in used:
+                continue
+            ids[i] = k
+            used.add(k)
+        for i in range(len(centers)):
+            if ids[i] is None:
+                ids[i] = self.next_id
+                self.next_id += 1
+        for i, c in enumerate(centers):
+            self.last[ids[i]] = (
+                float(c[0]), float(c[1]), t
+            )
+        return ids
 
 
 # ==============================
@@ -587,8 +652,8 @@ def brackets(img, box, s):
               (cx, cy + dy * ln), th)
 
 
-def meters(img, items, s):
-    """'READING' panel, bottom left."""
+def meters(img, items, s, title="READING"):
+    """Movement bars, bottom left."""
     if not items:
         return
     h, w = img.shape[:2]
@@ -597,7 +662,7 @@ def meters(img, items, s):
     bh = int(10 * s)
     row = int(30 * s)
     top = h - m - row * len(items) - int(40 * s)
-    y = text_bar(img, "READING", m, top, s)
+    y = text_bar(img, title, m, top, s)
     y += int(10 * s)
     for lab, fill in items:
         cv2.putText(
@@ -620,25 +685,30 @@ def meters(img, items, s):
         y += row
 
 
-def draw(bgr, pts, labels, status, glasses,
-         reading=None):
-    """Return a new frame with the overlay.
+def tag(img, text, x, y_bottom, s):
+    """Small label sitting on top of a box."""
+    th = max(1, int(2 * s))
+    (tw, tht), _ = cv2.getTextSize(
+        text, FONT, 0.6 * s, th
+    )
+    pad = int(6 * s)
+    y1 = max(0, y_bottom - tht - 2 * pad)
+    x2 = x + tw + 2 * pad
+    cv2.rectangle(img, (x, y1), (x2, y_bottom),
+                  WHITE, -1)
+    cv2.putText(
+        img, text, (x + pad, y_bottom - pad),
+        FONT, 0.6 * s, BLACK, th, cv2.LINE_AA,
+    )
 
-    pts: face points (0-1) or None.
-    labels: list of flag strings.
-    status: short text for the top bar.
-    glasses: True for the reveal look.
-    """
-    img = reveal(bgr) if glasses else bgr.copy()
+
+def draw_person(img, p, s):
+    """Brackets, number tag and flags."""
     h, w = img.shape[:2]
-    s = scale_for(w)
     m = int(10 * s)
-    text_bar(img, f"WE LIVE // {status}", m, m, s)
-    if pts is None:
-        return img
-    meters(img, reading, s)
-    box = face_box(pts, w, h)
+    box = face_box(p["pts"], w, h)
     brackets(img, box, s)
+    labels = p.get("labels") or []
     if labels:
         th = max(2, int(4 * s))
         cv2.rectangle(
@@ -647,11 +717,53 @@ def draw(bgr, pts, labels, status, glasses,
         cv2.rectangle(
             img, box[:2], box[2:], WHITE, th
         )
+    name = f"P{p['id']}"
+    status = p.get("status") or ""
+    if status.startswith("HOLD"):
+        secs = status.split()[-1]
+        name = f"{name} BASELINE {secs}"
+    tag(img, name, box[0], box[1] - 2, s)
     y = box[3] + m
-    for lab in labels[:4]:
+    for lab in labels[:3]:
         if y > h - int(40 * s):
             break
         y = text_bar(img, lab, box[0], y, s) + 2
+
+
+def draw_room(bgr, people, glasses, rec=False):
+    """Return a new frame with every person.
+
+    people: list of dicts with id, pts,
+    labels, status, top.
+    """
+    img = reveal(bgr) if glasses else bgr.copy()
+    h, w = img.shape[:2]
+    s = scale_for(w)
+    m = int(10 * s)
+    n = len(people)
+    if n == 0:
+        status = "NO FACE"
+    else:
+        hot = sum(1 for p in people if p.get("labels"))
+        word = "PERSON" if n == 1 else "PEOPLE"
+        status = f"{n} {word}"
+        if hot:
+            status += f"  {hot} FLAGGED"
+    if rec:
+        status += "  REC"
+    text_bar(img, f"WE LIVE // {status}", m, m, s)
+    for p in people:
+        draw_person(img, p, s)
+    # Bars for whoever is moving most.
+    best = None
+    for p in people:
+        top = p.get("top") or []
+        if top and (best is None
+                    or top[0][1] > best["top"][0][1]):
+            best = p
+    if best is not None:
+        meters(img, best["top"], s,
+               f"P{best['id']} READING")
     return img
 
 
@@ -686,53 +798,97 @@ def make_writer(path, fps):
 # ANALYZE
 # ==============================
 
-def analyze(path, mpath, max_s, step, prog=None):
-    """Pass 1. Returns a dict of arrays."""
+def analyze(path, mpath, cfg, prog=None):
+    """Pass 1: every face in every frame.
+
+    Returns frames info plus one score
+    table per person.
+    """
     cap, fps, n = open_video(path)
-    lm = make_landmarker(mpath)
-    limit = int(max_s * fps)
+    lm = make_landmarker(mpath, cfg["faces"])
+    ids = FaceIDs()
+    limit = int(cfg["max_s"] * fps)
     if n > 0:
         limit = min(limit, n)
-    rows, times, fidx, pts_list = [], [], [], []
-    nan_row = np.full(len(AU_NAMES), np.nan)
+    step = cfg["step"]
+    times, fidx, faces = [], [], []
+    seen = {}
     i = 0
     while i < limit:
         ok, bgr = cap.read()
         if not ok:
             break
         if i % step == 0:
-            bgr = fit(bgr)
+            bgr = fit(bgr, cfg["detail"])
+            if cfg["boost"]:
+                bgr = boost(bgr)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             t = i / fps
-            pts, shapes = detect(lm, rgb, t * 1000)
-            if pts is None:
-                rows.append(nan_row)
-            else:
-                rows.append(au_row(shapes))
-            pts_list.append(pts)
+            found = detect_all(lm, rgb, t * 1000)
+            cents = [f[0].mean(axis=0) for f in found]
+            pids = ids.assign(cents, t)
+            k = len(times)
+            here = []
+            for (pts, shapes), pid in zip(found, pids):
+                seen.setdefault(pid, {})[k] = \
+                    au_row(shapes)
+                here.append((pid, pts))
+            faces.append(here)
             times.append(t)
             fidx.append(i)
         i += 1
         if prog and i % 15 == 0:
             prog.progress(
                 min(i / max(limit, 1), 1.0),
-                text=f"READING FACE  {i}/{limit}",
+                text=f"READING FACES  {i}/{limit}",
             )
     cap.release()
     lm.close()
+    rows = {}
+    for pid, got in seen.items():
+        arr = np.full(
+            (len(times), len(AU_NAMES)), np.nan,
+            dtype=np.float32,
+        )
+        for k, row in got.items():
+            arr[k] = row
+        rows[pid] = arr
     return {
         "fps": fps,
         "total": i,
-        "rows": np.array(rows, dtype=np.float32),
         "times": np.array(times),
         "fidx": np.array(fidx),
-        "pts": pts_list,
+        "faces": faces,
+        "rows": rows,
     }
 
 
-def _labels_at(i, events, hold):
+def find_all_events(data, cfg):
+    """Baseline and flags for each person."""
+    events, zs = [], {}
+    for pid, arr in data["rows"].items():
+        mu, sd = baseline(
+            arr, data["times"], cfg["base_s"]
+        )
+        if mu is None:
+            continue
+        z = zscores(arr, mu, sd)
+        zs[pid] = z
+        for e in find_events(
+            z, data["times"], data["fidx"],
+            AU_NAMES, cfg,
+        ):
+            e["person"] = f"P{pid}"
+            events.append(e)
+    events.sort(key=lambda e: e["start_s"])
+    return events, zs
+
+
+def _labels_at(i, pid, events, hold):
     out = []
     for e in events:
+        if e["person"] != f"P{pid}":
+            continue
         if e["start_f"] <= i <= e["end_f"] + hold:
             out.append(
                 f"{e['code']}  Z{e['peak_z']:.1f}"
@@ -741,30 +897,38 @@ def _labels_at(i, events, hold):
     return out
 
 
-def render(path, data, events, glasses,
+def render(path, data, events, cfg, glasses,
            out_path, prog=None):
-    """Pass 2. Writes the annotated mp4."""
+    """Pass 2: flags drawn on their own frames."""
     cap, fps, _ = open_video(path)
     writer = make_writer(out_path, fps)
     hold = int(fps * 0.6)
     fidx = data["fidx"]
     total = data["total"]
     k = 0
-    pts = None
+    here = []
     for i in range(total):
         ok, bgr = cap.read()
         if not ok:
             break
-        bgr = fit(bgr)
-        # Use the newest face points at or
-        # before this frame (last known pose).
+        bgr = fit(bgr, cfg["detail"])
+        if cfg["boost"]:
+            bgr = boost(bgr)
+        # Newest faces at or before this frame
+        # (last known pose).
         while k < len(fidx) and fidx[k] <= i:
-            pts = data["pts"][k]
+            here = data["faces"][k]
             k += 1
-        labels = _labels_at(i, events, hold)
-        status = f"{len(labels)} FLAG" if labels \
-            else "WATCHING"
-        img = draw(bgr, pts, labels, status, glasses)
+        people = []
+        for pid, pts in here:
+            people.append({
+                "id": pid,
+                "pts": pts,
+                "labels": _labels_at(
+                    i, pid, events, hold
+                ),
+            })
+        img = draw_room(bgr, people, glasses)
         writer.append_data(
             cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         )
@@ -782,29 +946,45 @@ def render(path, data, events, glasses,
 # ==============================
 
 class LiveProcessor:
-    """Runs face scoring on each live frame.
+    """Scores every face on each live frame.
 
+    Each person gets their own baseline.
     The overlay is drawn on the same frame
     that was scored, so boxes never trail
-    behind the face.
+    behind faces.
     """
 
     def __init__(self, mpath, cfg):
         self.lock = threading.Lock()
-        self.lm = make_landmarker(mpath)
-        self.tracker = LiveTracker(AU_NAMES, cfg)
+        self.mpath = mpath
+        self.cfg = dict(cfg)
+        self.faces = cfg["faces"]
+        self.lm = make_landmarker(mpath, self.faces)
+        self.ids = FaceIDs()
+        self.trackers = {}
         self.glasses = True
+        self.rec = False
         self.t0 = time.time()
         self.last_ms = -1
 
-    def set_cfg(self, cfg, glasses):
+    def set_cfg(self, cfg, glasses, rec=False):
         with self.lock:
-            self.tracker.set_cfg(cfg)
+            self.cfg = dict(cfg)
             self.glasses = glasses
+            self.rec = rec
+            for tr in self.trackers.values():
+                tr.set_cfg(cfg)
+            if cfg["faces"] != self.faces:
+                self.lm.close()
+                self.faces = cfg["faces"]
+                self.lm = make_landmarker(
+                    self.mpath, self.faces
+                )
 
     def reset(self):
         with self.lock:
-            self.tracker.reset()
+            self.ids = FaceIDs()
+            self.trackers = {}
 
     def _stamp(self):
         ms = int((time.time() - self.t0) * 1000)
@@ -815,20 +995,36 @@ class LiveProcessor:
 
     def process(self, bgr):
         with self.lock:
-            bgr = fit(bgr, 640)
+            bgr = fit(bgr, self.cfg["detail"])
+            if self.cfg["boost"]:
+                bgr = boost(bgr)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             ms = self._stamp()
-            pts, shapes = detect(self.lm, rgb, ms)
-            if pts is None:
-                status, labels = "NO FACE", []
-            else:
-                row = au_row(shapes)
-                status, labels = self.tracker.update(
-                    ms / 1000.0, row
+            t = ms / 1000.0
+            found = detect_all(self.lm, rgb, ms)
+            cents = [f[0].mean(axis=0) for f in found]
+            pids = self.ids.assign(cents, t)
+            people = []
+            for (pts, shapes), pid in zip(found, pids):
+                tr = self.trackers.get(pid)
+                if tr is None:
+                    tr = LiveTracker(AU_NAMES, self.cfg)
+                    self.trackers[pid] = tr
+                status, labels = tr.update(
+                    t, au_row(shapes)
                 )
-            return draw(
-                bgr, pts, labels, status,
-                self.glasses, self.tracker.top,
+                people.append({
+                    "id": pid,
+                    "pts": pts,
+                    "labels": labels,
+                    "status": status,
+                    "top": tr.top,
+                })
+            for pid in list(self.trackers):
+                if pid not in self.ids.last:
+                    del self.trackers[pid]
+            return draw_room(
+                bgr, people, self.glasses, self.rec
             )
 
 
@@ -870,9 +1066,28 @@ def flag_settings(live=False):
         "PUT ON THE GLASSES", value=True,
         help="Hard black-and-white view.",
     )
+    sb.markdown("### THE ROOM")
+    faces = sb.slider(
+        "PEOPLE TO TRACK", 1, 6, 4,
+        help="More people = slower.",
+    )
+    detail = sb.select_slider(
+        "PICTURE DETAIL",
+        options=[640, 800, 960, 1280],
+        value=960,
+        help="Higher finds smaller faces "
+             "farther away, but runs slower.",
+    )
+    boost_on = sb.toggle(
+        "LOW-LIGHT BOOST", value=False,
+        help="Brightens dark rooms so faces "
+             "are easier to read.",
+    )
+    sb.markdown("### FLAGS")
     base_s = sb.slider(
         "BASELINE SECONDS", 3, 30, 10,
-        help="Calm stretch used as normal.",
+        help="Calm stretch used as normal, "
+             "per person.",
     )
     thr = sb.slider(
         "SPIKE THRESHOLD (Z)", 1.5, 6.0, 3.0, 0.1,
@@ -887,6 +1102,9 @@ def flag_settings(live=False):
         AU_NAMES, default=DEFAULT_WATCH,
     )
     cfg = {
+        "faces": faces,
+        "detail": detail,
+        "boost": boost_on,
         "base_s": base_s,
         "thr": thr,
         "min_ms": min_ms,
@@ -916,14 +1134,15 @@ def page_home():
     st.markdown(
         "Brief facial movements, flagged "
         "against each person's own calm "
-        "baseline. Pick a mode in the "
-        "sidebar."
+        "baseline. Tracks up to six people "
+        "in the room at once. Pick a mode "
+        "in the sidebar."
     )
     c1, c2, c3 = st.columns(3)
     c1.markdown("### UPLOAD\nA clip from "
                 "your glasses.")
-    c2.markdown("### PHONE CAMERA\nLive, in "
-                "your phone browser.")
+    c2.markdown("### LIVE CAMERA\nComputer "
+                "webcam or phone camera.")
     c3.markdown("### GLASSES STREAM\nLive "
                 "from the glasses. Laptop.")
     note("These are facial movement flags. "
@@ -945,34 +1164,25 @@ def run_upload(upload, cfg, glasses):
     try:
         bar = st.progress(0.0, text="LOADING MODEL")
         mpath = model_path()
-        data = analyze(
-            tmp_in.name, mpath,
-            cfg["max_s"], cfg["step"], bar,
-        )
-        mu, sd = baseline(
-            data["rows"], data["times"], cfg["base_s"]
-        )
-        if mu is None:
+        data = analyze(tmp_in.name, mpath, cfg, bar)
+        events, zs = find_all_events(data, cfg)
+        if not zs:
             bar.empty()
             st.error("NO CLEAR FACE FOUND IN THIS CLIP.")
             return None
-        z = zscores(data["rows"], mu, sd)
-        events = find_events(
-            z, data["times"], data["fidx"],
-            AU_NAMES, cfg,
-        )
-        render(tmp_in.name, data, events,
+        render(tmp_in.name, data, events, cfg,
                glasses, out_path, bar)
         bar.empty()
         with open(out_path, "rb") as f:
             video = f.read()
-        found = (~np.isnan(data["rows"][:, 0])).mean()
+        frames = max(len(data["faces"]), 1)
+        with_face = sum(1 for f in data["faces"] if f)
         return {
             "video": video,
             "events": events,
-            "z": z,
+            "z": zs,
             "times": data["times"],
-            "face_pct": float(found),
+            "face_pct": with_face / frames,
         }
     finally:
         for p in (tmp_in.name, out_path):
@@ -983,27 +1193,30 @@ def run_upload(upload, cfg, glasses):
 def show_results(res, cfg):
     st.markdown("### THE REVEAL")
     st.video(res["video"])
-    m1, m2 = st.columns(2)
-    m1.metric("FLAGS", len(res["events"]))
-    m2.metric("FACE FOUND",
+    m1, m2, m3 = st.columns(3)
+    m1.metric("PEOPLE", len(res["z"]))
+    m2.metric("FLAGS", len(res["events"]))
+    m3.metric("FACE FOUND",
               f"{res['face_pct'] * 100:.0f}%")
     df = pd.DataFrame(res["events"])
     if df.empty:
         note("No brief spikes found with these "
              "settings.")
     else:
+        df["who"] = df["person"] + " " + df["code"]
         st.markdown("### TIMELINE")
         fig = px.scatter(
-            df, x="start_s", y="code",
-            size="peak_z", hover_data=["dur_ms"],
+            df, x="start_s", y="who",
+            size="peak_z", symbol="person",
+            hover_data=["dur_ms"],
             labels={"start_s": "SECONDS",
-                    "code": "ACTION UNIT"},
+                    "who": "PERSON / ACTION UNIT"},
         )
         st.plotly_chart(style_fig(fig),
                         use_container_width=True)
         st.markdown("### FLAGS")
-        show = df[["start_s", "au", "dur_ms",
-                   "peak_z"]]
+        show = df[["start_s", "person", "au",
+                   "dur_ms", "peak_z"]]
         st.dataframe(show, use_container_width=True,
                      hide_index=True)
         st.download_button(
@@ -1012,12 +1225,18 @@ def show_results(res, cfg):
             file_name="we_live_flags.csv",
             mime="text/csv",
         )
-    st.markdown("### ONE ACTION UNIT OVER TIME")
-    pick = st.selectbox("ACTION UNIT", AU_NAMES)
+    st.markdown("### ONE PERSON OVER TIME")
+    pids = sorted(res["z"])
+    c1, c2 = st.columns(2)
+    pid = c1.selectbox(
+        "PERSON", pids,
+        format_func=lambda p: f"P{p}",
+    )
+    pick = c2.selectbox("ACTION UNIT", AU_NAMES)
     j = AU_NAMES.index(pick)
     line = pd.DataFrame({
         "SECONDS": res["times"],
-        "Z": res["z"][:, j],
+        "Z": res["z"][pid][:, j],
     })
     fig2 = px.line(line, x="SECONDS", y="Z")
     fig2.add_hline(y=cfg["thr"], line_dash="dash",
@@ -1087,21 +1306,33 @@ def show_recording(path):
 
 
 # ==============================
-# PAGE: PHONE CAMERA
+# PAGE: LIVE CAMERA
 # ==============================
 
-def page_phone():
-    sign("PHONE CAMERA", "LIVE IN YOUR BROWSER")
+CAMERAS = {
+    "COMPUTER WEBCAM": {},
+    "PHONE BACK": {
+        # "exact" makes the phone obey. A plain
+        # value is only a hint and gets ignored.
+        "facingMode": {"exact": "environment"},
+    },
+    "PHONE FRONT": {"facingMode": "user"},
+}
+
+
+def page_live():
+    sign("LIVE CAMERA", "COMPUTER OR PHONE")
     cfg, glasses = flag_settings(live=True)
-    facing = st.radio(
-        "CAMERA", ["BACK", "FRONT"], horizontal=True
+    cam = st.radio(
+        "CAMERA", list(CAMERAS), horizontal=True
     )
     consent = st.checkbox(
-        "The person on camera agreed to be "
+        "The people on camera agreed to be "
         "analyzed."
     )
-    note("Hold the face still for the baseline "
-         "first. Frames are not saved.")
+    note("Each person needs a few calm seconds "
+         "for their baseline. Frames are not "
+         "saved unless you record.")
     if not consent:
         return
     mpath = model_path()
@@ -1110,15 +1341,15 @@ def page_phone():
             mpath, cfg
         )
     proc = st.session_state["wl_live"]
-    proc.set_cfg(cfg, glasses)
-    if st.button("RESET BASELINE"):
-        proc.reset()
     record = st.toggle(
         "RECORD", value=False,
         help="Records the video with the "
              "overlay. Turn on before START.",
     )
-    path = rec_path("phone")
+    proc.set_cfg(cfg, glasses, record)
+    if st.button("RESET BASELINES"):
+        proc.reset()
+    path = rec_path("live")
 
     def recorder():
         return MediaRecorder(path, format="mp4")
@@ -1130,14 +1361,13 @@ def page_phone():
             out, format="bgr24"
         )
 
-    mode = "environment" if facing == "BACK" \
-        else "user"
-    # "exact" makes the phone obey. A plain
-    # value is only a hint and gets ignored.
-    if mode == "environment":
-        video = {"facingMode": {"exact": mode}}
-    else:
-        video = {"facingMode": mode}
+    # Ask for a sharp picture so faces
+    # across the room have enough detail.
+    video = {
+        "width": {"ideal": 1280},
+        "height": {"ideal": 720},
+    }
+    video.update(CAMERAS[cam])
     note("After switching camera, tap START "
          "again.")
     config, relay = rtc_config()
@@ -1145,8 +1375,9 @@ def page_phone():
         note("No relay server set. If the video "
              "never connects, add Twilio keys "
              "to Streamlit secrets.")
+    slug = cam.replace(" ", "-").lower()
     ctx = webrtc_streamer(
-        key=f"we-live-{mode}-{int(record)}",
+        key=f"we-live-{slug}-{int(record)}",
         mode=WebRtcMode.SENDRECV,
         rtc_configuration=config,
         media_stream_constraints={
@@ -1196,7 +1427,7 @@ def page_glasses():
         st.session_state["wl_glasses"] = \
             LiveProcessor(mpath, cfg)
     proc = st.session_state["wl_glasses"]
-    proc.set_cfg(cfg, glasses)
+    proc.set_cfg(cfg, glasses, record)
     cap = cv2.VideoCapture(url)
     if not cap.isOpened():
         st.error("CAN'T OPEN THAT STREAM. IS THE "
@@ -1245,15 +1476,16 @@ def page_about():
     sign("HOW IT WORKS", "AND WHAT IT CAN'T DO")
     st.markdown("""
 ### THE PIPELINE
-1. **Frames** come from a clip, your phone
-   camera, or the glasses' live stream.
-2. **Face tracking**: MediaPipe finds 478
-   face points and 52 movement scores
-   (blendshapes) per frame.
+1. **Frames** come from a clip, a computer
+   or phone camera, or the glasses' stream.
+2. **Face tracking**: MediaPipe finds up to
+   six faces, each with 478 points and 52
+   movement scores (blendshapes) per frame.
+   Each face keeps a number (P1, P2...).
 3. **Action Units**: scores are grouped
    into rough FACS Action Units.
 4. **Baseline**: the first seconds set
-   what is normal for this person.
+   what is normal for each person.
 5. **Flags**: a spike far above normal
    that starts and ends fast (default
    40 to 500 ms) is flagged.
@@ -1280,7 +1512,7 @@ def page_about():
 PAGES = {
     "HOME": page_home,
     "UPLOAD": page_upload,
-    "PHONE CAMERA": page_phone,
+    "LIVE CAMERA": page_live,
     "GLASSES STREAM": page_glasses,
     "ABOUT": page_about,
 }

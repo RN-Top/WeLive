@@ -3,8 +3,9 @@
 LOOK CLOSER. A Streamlit app that flags
 brief facial movements (possible
 micro-expressions) in video from camera
-glasses or a phone camera, measured
-against each person's own calm baseline.
+glasses, a computer webcam or a phone
+camera. Tracks up to six people at once,
+each against their own calm baseline.
 
 These are movement flags, not a lie
 detector. Research has not shown that
@@ -49,17 +50,19 @@ files** instead.
   upload a clip from the glasses. You
   get the annotated video, a timeline,
   a flag table and a CSV.
-- **Phone camera** (works on Streamlit
-  Cloud): open the app in your phone's
-  browser. Live, with some lag.
+- **Live camera** (works on Streamlit
+  Cloud): computer webcam, phone back
+  camera or phone front camera. Live,
+  with some lag. RECORD saves the video
+  with the overlay for download.
 - **Glasses stream** (laptop only):
   reads the glasses' live stream.
 - **About**: how it works and its
   limits.
 
-## Phone camera: relay server
+## Live camera: relay server
 
-If the phone video never connects, add
+If the live video never connects, add
 a free Twilio account's keys in
 Streamlit Cloud > app > Settings >
 Secrets:
@@ -82,6 +85,13 @@ TWILIO_AUTH_TOKEN = "your token"
    Glasses Stream in the sidebar.
 
 ## Settings (sidebar)
+
+- **People to track**: 1 to 6. More
+  people runs slower.
+- **Picture detail**: higher finds
+  smaller faces farther away.
+- **Low-light boost**: brightens dark
+  rooms.
 
 - **Put on the glasses**: black-and-white
   view.
