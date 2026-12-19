@@ -1,1 +1,101 @@
-# WeLive
+# WE LIVE
+
+LOOK CLOSER. A Streamlit app that flags
+brief facial movements (possible
+micro-expressions) in video from camera
+glasses or a phone camera, measured
+against each person's own calm baseline.
+
+These are movement flags, not a lie
+detector. Research has not shown that
+micro-expressions reliably reveal lies.
+
+## Files
+
+```
+app.py
+requirements.txt
+packages.txt
+README.md
+.streamlit/config.toml
+```
+
+- `app.py`: the whole app in one file.
+- `requirements.txt`: Python libraries.
+- `packages.txt`: system libraries that
+  MediaPipe needs on Streamlit Cloud.
+- `.streamlit/config.toml`: black-and-
+  white theme and 300 MB upload limit.
+
+In GitHub, tap **Add file > Create new
+file** and type the full path, like
+`.streamlit/config.toml`. Typing the `/`
+makes the folder. If `app.py` is too
+long to paste, use **Add file > Upload
+files** instead.
+
+## Deploy on Streamlit Cloud
+
+1. New app > pick this repo.
+2. Main file: `app.py`
+3. Advanced settings > Python **3.12**.
+4. Deploy. The first start is slow
+   because it installs MediaPipe and
+   downloads the face model.
+
+## Modes (sidebar menu)
+
+- **Upload** (works on Streamlit Cloud):
+  upload a clip from the glasses. You
+  get the annotated video, a timeline,
+  a flag table and a CSV.
+- **Phone camera** (works on Streamlit
+  Cloud): open the app in your phone's
+  browser. Live, with some lag.
+- **Glasses stream** (laptop only):
+  reads the glasses' live stream.
+- **About**: how it works and its
+  limits.
+
+## Phone camera: relay server
+
+If the phone video never connects, add
+a free Twilio account's keys in
+Streamlit Cloud > app > Settings >
+Secrets:
+
+```
+TWILIO_ACCOUNT_SID = "your sid"
+TWILIO_AUTH_TOKEN = "your token"
+```
+
+## Glasses stream on a laptop
+
+1. Install Python 3.12 and run:
+   `pip install -r requirements.txt`
+2. Start a free RTMP server such as
+   MediaMTX on the laptop.
+3. Send the glasses' live stream to
+   `rtmp://<laptop-ip>:1935/live/welive`
+   (check Mentra's docs for how).
+4. Run `streamlit run app.py` and pick
+   Glasses Stream in the sidebar.
+
+## Settings (sidebar)
+
+- **Put on the glasses**: black-and-white
+  view.
+- **Baseline seconds**: calm stretch at
+  the start used as "normal".
+- **Spike threshold**: higher means
+  fewer flags.
+- **Spike length**: default 40-500 ms.
+- **Action units**: AU26 (jaw) is off by
+  default because talking triggers it.
+
+## Limits
+
+- Blendshape-to-AU mapping is rough.
+- Talking, blinks, head turns and bad
+  light cause false flags.
+- Only analyze people who agreed to it.
