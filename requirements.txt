@@ -1,0 +1,10 @@
+streamlit>=1.36
+mediapipe>=0.10.30
+numpy
+pandas
+plotly
+imageio
+imageio-ffmpeg
+streamlit-webrtc
+av
+twilio
