@@ -9,4 +9,5 @@ streamlit-webrtc
 aiortc
 av
 twilio
-yt-dlp
+yt-dlp[default]
+deno

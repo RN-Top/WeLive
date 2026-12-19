@@ -4,7 +4,10 @@ Paste this whole file as app.py.
 Also needs: requirements.txt,
 packages.txt, .streamlit/config.toml
 """
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1916,58 +1919,115 @@ IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
 UA = ("Mozilla/5.0 (X11; Linux x86_64) "
       "AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/124.0 Safari/537.36")
+# Video only, up to 720p. Live feeds use
+# HLS, which pipes cleanly.
+YT_FORMAT = (
+    "best[height<=720][protocol^=m3u8]"
+    "/bv*[height<=720][ext=mp4]"
+    "/b[height<=720]/bv*/b"
+)
+
+
+def ytdlp_cmd():
+    """yt-dlp command, with Deno for YouTube.
+
+    YouTube needs a JavaScript runtime to
+    unlock its streams. The 'deno' pip
+    package ships one.
+    """
+    cmd = [sys.executable, "-m", "yt_dlp",
+           "--no-playlist", "--no-warnings",
+           "--socket-timeout", "20"]
+    try:
+        from deno import find_deno_bin
+
+        cmd += ["--js-runtimes",
+                f"deno:{find_deno_bin()}"]
+    except Exception:
+        pass
+    return cmd
 
 
 @st.cache_data(ttl=600, show_spinner=False)
 def resolve_link(url):
-    """Turn a page link into a video stream.
+    """What kind of link is this?
 
-    Direct video and image links pass
-    straight through. Other pages (YouTube,
-    news sites, social video) go through
-    yt-dlp, which finds the stream inside.
-    Returns (kind, stream_url, headers, title).
+    Returns (kind, title, is_live).
+    kind: "direct" video, "image", or "page"
+    (a site like YouTube that yt-dlp reads).
     """
     low = url.lower().split("?")[0]
     if url.startswith(("rtmp://", "rtsp://")):
-        return "video", url, {}, url
+        return "direct", url, True
     if low.endswith(VIDEO_EXT):
-        return "video", url, {}, url
+        return "direct", url, False
     if low.endswith(IMAGE_EXT):
-        return "image", url, {}, url
-    import yt_dlp
-
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "format": (
-            "best[height<=720][vcodec!=none]"
-            "/best[vcodec!=none]/best"
-        ),
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-    if info.get("entries"):
-        info = info["entries"][0]
-    stream = info.get("url")
-    if not stream:
-        raise ValueError("No playable video found.")
-    headers = dict(info.get("http_headers") or {})
+        return "image", url, False
+    cmd = ytdlp_cmd() + [
+        "-J", "-f", YT_FORMAT, url,
+    ]
+    res = subprocess.run(
+        cmd, capture_output=True, text=True,
+        timeout=90,
+    )
+    if res.returncode != 0:
+        err = res.stderr.strip().splitlines()
+        raise ValueError(err[-1] if err else
+                         "No playable video found.")
+    info = json.loads(res.stdout)
     title = info.get("title") or url
-    if info.get("is_live"):
+    live = bool(info.get("is_live"))
+    if live:
         title = "LIVE: " + title
-    return "video", stream, headers, title
+    return "page", title, live
 
 
-def open_stream(stream, headers):
-    """Open a network video with PyAV."""
-    opts = {"rw_timeout": "15000000"}
-    if headers:
-        opts["headers"] = "".join(
-            f"{k}: {v}\r\n" for k, v in headers.items()
+class Source:
+    """An open video, direct or through yt-dlp."""
+
+    def __init__(self, url, kind):
+        self.proc = None
+        self.log = None
+        if kind == "direct":
+            self.container = av.open(
+                url, timeout=20,
+                options={"rw_timeout": "20000000"},
+            )
+            return
+        # yt-dlp downloads the stream and
+        # pipes it to us as it arrives.
+        self.log = tempfile.TemporaryFile()
+        cmd = ytdlp_cmd() + [
+            "-q", "-f", YT_FORMAT,
+            "--hls-use-mpegts", "-o", "-", url,
+        ]
+        self.proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE,
+            stderr=self.log,
         )
-    return av.open(stream, options=opts, timeout=20)
+        self.container = av.open(
+            self.proc.stdout, timeout=30
+        )
+
+    def error_text(self):
+        if self.log is None:
+            return ""
+        self.log.seek(0)
+        lines = self.log.read().decode(
+            errors="ignore"
+        ).strip().splitlines()
+        return lines[-1] if lines else ""
+
+    def close(self):
+        try:
+            self.container.close()
+        except Exception:
+            pass
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait()
+        if self.log is not None:
+            self.log.close()
 
 
 def fetch_image(url):
@@ -1997,31 +2057,42 @@ def show_image(url, cfg, glasses, mpath):
         for i, (pts, _) in enumerate(found)
     ]
     out = draw_room(bgr, people, glasses)
-    st.image(out, channels="BGR",
-             width="stretch")
+    st.image(out, channels="BGR", width="stretch")
 
 
-def play_video(stream, headers, proc, record, path):
-    """Play a stream live through the lens.
+class Player:
+    """Plays sources live through the lens.
 
     Keeps pace with the video. If reading
     falls behind, it skips frames to stay
-    live instead of drifting late.
+    live instead of drifting late. The
+    clock carries on across reconnects.
     """
-    view = st.empty()
-    info = st.empty()
-    writer = None
-    container = open_stream(stream, headers)
-    try:
-        vs = container.streams.video[0]
+
+    def __init__(self, proc, record, path):
+        self.proc = proc
+        self.record = record
+        self.path = path
+        self.view = st.empty()
+        self.info = st.empty()
+        self.writer = None
+        self.clock = 0.0
+        self.seen = 0
+        self.skipped = 0
+
+    def play(self, src):
+        """Returns how many frames it showed."""
+        c = src.container
+        vs = c.streams.video[0]
         vs.thread_type = "AUTO"
         fps = float(vs.average_rate or 30)
         if fps <= 0 or fps > 120:
             fps = 30.0
         t_wall = time.time()
+        start = self.clock
         first = None
-        shown = skipped = 0
-        for n, frame in enumerate(container.decode(vs)):
+        shown = 0
+        for n, frame in enumerate(c.decode(vs)):
             if frame.pts is not None and vs.time_base:
                 vt = float(frame.pts * vs.time_base)
             else:
@@ -2029,34 +2100,80 @@ def play_video(stream, headers, proc, record, path):
             if first is None:
                 first = vt
             vt -= first
+            self.clock = start + vt
+            self.seen += 1
             lag = (time.time() - t_wall) - vt
             if lag > 0.25:
-                skipped += 1
+                self.skipped += 1
                 continue
             if lag < 0:
                 time.sleep(min(-lag, 0.5))
-            bgr = frame.to_ndarray(format="bgr24")
-            out = proc.process(bgr, int(vt * 1000))
-            if record:
-                if writer is None:
-                    writer = make_writer(path, fps)
-                writer.append_data(cv2.cvtColor(
-                    out, cv2.COLOR_BGR2RGB
-                ))
-            view.image(out, channels="BGR",
-                       width="stretch")
+            self._show(frame, fps)
             shown += 1
-            if shown % 30 == 0:
-                pct = 100 * skipped / max(n + 1, 1)
-                info.caption(
-                    f"{vt:.0f}S IN  ·  SKIPPED "
-                    f"{pct:.0f}% OF FRAMES TO STAY LIVE"
+        return shown
+
+    def _show(self, frame, fps):
+        bgr = frame.to_ndarray(format="bgr24")
+        out = self.proc.process(
+            bgr, int(self.clock * 1000)
+        )
+        if self.record:
+            if self.writer is None:
+                self.writer = make_writer(
+                    self.path, fps
                 )
-        st.markdown("### END OF VIDEO")
+            self.writer.append_data(
+                cv2.cvtColor(out, cv2.COLOR_BGR2RGB)
+            )
+        self.view.image(out, channels="BGR",
+                        width="stretch")
+        if self.seen % 30 == 0:
+            pct = 100 * self.skipped / self.seen
+            self.info.caption(
+                f"{self.clock:.0f}S IN  ·  SKIPPED "
+                f"{pct:.0f}% OF FRAMES TO STAY LIVE"
+            )
+
+    def close(self):
+        if self.writer is not None:
+            self.writer.close()
+
+
+def run_link(url, kind, live, proc, record, path):
+    """Play a link, reconnecting live feeds."""
+    player = Player(proc, record, path)
+    tries = 3 if live else 1
+    try:
+        for attempt in range(tries):
+            src = None
+            err = ""
+            shown = 0
+            try:
+                src = Source(url, kind)
+                shown = player.play(src)
+            except (av.error.FFmpegError, OSError) as e:
+                err = str(e)
+            finally:
+                if src is not None:
+                    detail = src.error_text()
+                    err = detail or err
+                    src.close()
+            if not live and shown:
+                st.markdown("### END OF VIDEO")
+                return
+            if attempt < tries - 1:
+                st.toast("FEED DROPPED. RECONNECTING.")
+                time.sleep(2)
+        msg = "THE STREAM STOPPED."
+        if err:
+            msg += f" {err[:200]}"
+        st.error(msg)
+        note("If YouTube says to sign in or that "
+             "you're a bot, it is blocking this "
+             "server. Try another channel, or "
+             "download the clip and use UPLOAD.")
     finally:
-        container.close()
-        if writer is not None:
-            writer.close()
+        player.close()
 
 
 def page_browser():
@@ -2064,7 +2181,8 @@ def page_browser():
     cfg, glasses = flag_settings(live=True)
     url = st.text_input(
         "TYPE OR PASTE A LINK",
-        placeholder="https://www.youtube.com/...",
+        placeholder="https://www.youtube.com/"
+                    "@SkyNews/live",
     )
     note("Live news, debates, YouTube, social "
          "video, a livestream, a video file or "
@@ -2083,10 +2201,10 @@ def page_browser():
     if not running:
         show_recording(path)
         return
+    url = url.strip()
     try:
         with st.spinner("FINDING THE VIDEO"):
-            kind, stream, headers, title = \
-                resolve_link(url.strip())
+            kind, title, live = resolve_link(url)
     except Exception as e:
         st.error("CAN'T OPEN THAT LINK. "
                  f"{str(e)[:200]}")
@@ -2095,7 +2213,7 @@ def page_browser():
     mpath = model_path()
     if kind == "image":
         try:
-            show_image(stream, cfg, glasses, mpath)
+            show_image(url, cfg, glasses, mpath)
         except Exception as e:
             st.error(f"CAN'T LOAD THAT IMAGE. {e}")
         return
@@ -2107,11 +2225,7 @@ def page_browser():
     proc = LiveProcessor(mpath, cfg)
     proc.set_cfg(cfg, glasses, record)
     st.session_state["wl_browser"] = proc
-    try:
-        play_video(stream, headers, proc,
-                   record, path)
-    except av.error.FFmpegError as e:
-        st.error(f"STREAM STOPPED. {str(e)[:200]}")
+    run_link(url, kind, live, proc, record, path)
 
 
 # ==============================
