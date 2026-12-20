@@ -4115,7 +4115,7 @@ def page_browser():
                         disabled=not (url and ok))
     path = rec_path("browser")
     if not running:
-        _sound_stop(
+        _sound_reset(
             st.session_state.get("wl_sound", {})
         )
         held = st.session_state.get("wl_sound_proc")
@@ -4261,6 +4261,20 @@ def _sound_source(url, kind, info, state, start=0):
             ), start)
         except Exception:
             pass
+    # Use the download that was started and
+    # checked before the video box opened.
+    ready = state.pop("ready", None)
+    if ready is None:
+        ready = _start_pipe(url, info, start, None)
+    state["proc"] = ready["proc"]
+    state["log"] = ready["log"]
+    pipe = io.BufferedReader(
+        PeekedPipe(ready["first"], ready["proc"].stdout)
+    )
+    return MediaPlayer(pipe, timeout=20)
+
+
+def _sound_cmd(url, info, start):
     cmd = ytdlp_cmd() + [
         "-q", "-f", SOUND_FORMAT,
         "--hls-use-mpegts", "-o", "-",
@@ -4271,14 +4285,68 @@ def _sound_source(url, kind, info, state, start=0):
         cmd += ["--load-info-json", info]
     else:
         cmd += [url]
+    return cmd
+
+
+def _start_pipe(url, info, start, beat):
+    """Start the download and wait for real
+    video, with a time limit and a reason
+    if none comes."""
     log = tempfile.TemporaryFile()
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=log,
+        _sound_cmd(url, info, start),
+        stdout=subprocess.PIPE, stderr=log,
         **group_kwargs(),
     )
-    state["proc"] = proc
-    state["log"] = log
-    return MediaPlayer(proc.stdout, timeout=60)
+    got = {}
+
+    def first_read():
+        try:
+            got["data"] = proc.stdout.read1(65536)
+        except Exception:
+            got["data"] = b""
+
+    reader = threading.Thread(target=first_read,
+                              daemon=True)
+    reader.start()
+    t0 = time.time()
+    while time.time() - t0 < FIRST_WAIT:
+        reader.join(1.0)
+        if not reader.is_alive():
+            break
+        if beat:
+            beat(int(time.time() - t0))
+    if got.get("data"):
+        return {"proc": proc, "log": log,
+                "first": got["data"],
+                "key": (url, start)}
+    kill_tree(proc)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    log.seek(0)
+    lines = log.read().decode(
+        errors="ignore").splitlines()
+    log.close()
+    errs = [x for x in lines if "ERROR" in x]
+    why = (errs or lines or [""])[-1]
+    raise RuntimeError(
+        f"No video arrived. {why}".strip()
+    )
+
+
+def _sound_reset(state):
+    """Stop everything, the waiting
+    download included."""
+    _sound_stop(state)
+    ready = state.pop("ready", None)
+    if ready:
+        kill_tree(ready["proc"])
+        try:
+            ready["log"].close()
+        except Exception:
+            pass
 
 
 def direct_url(info, need_sound=False):
@@ -4355,6 +4423,30 @@ def _sound_stop(state):
         log.close()
 
 
+def _sound_box(slug, record, start, config,
+               factory, callback, hear):
+    """The video-call style player box."""
+    return webrtc_streamer(
+        key=f"wl-sound-{slug}-{int(record)}-{start}",
+        mode=WebRtcMode.RECVONLY,
+        rtc_configuration=config,
+        media_stream_constraints={
+            "video": True,
+            "audio": True,
+        },
+        player_factory=factory,
+        video_html_attrs={
+            "autoPlay": True,
+            "controls": True,
+            "playsInline": True,
+            "style": {"width": "100%"},
+        },
+        video_frame_callback=callback,
+        audio_frame_callback=hear,
+        async_processing=True,
+    )
+
+
 def _sound_play(url, kind, live, info, proc,
                 record, path, start=0):
     """Stream the link with sound, through the
@@ -4382,30 +4474,53 @@ def _sound_play(url, kind, live, info, proc,
         return frame
 
     proc.recorder = recorder_for("browser", record)
+    need_pipe = (kind != "direct"
+                 and not _direct_with_sound(info))
+    running = state.get("proc")
+    running = running is not None and \
+        running.poll() is None
+    ready = state.get("ready")
+    if ready and (ready["key"] != (url, start)
+                  or ready["proc"].poll() is not None):
+        _sound_reset(state)
+        ready = None
+    if need_pipe and not running and ready is None:
+        wait = st.empty()
+
+        def beat(sec):
+            wait.caption(f"GETTING THE VIDEO READY  ·  "
+                         f"{sec}S")
+
+        try:
+            beat(0)
+            state["ready"] = _start_pipe(
+                url, info, start, beat
+            )
+        except RuntimeError as e:
+            wait.empty()
+            st.error(f"CAN'T PLAY THIS WITH SOUND. "
+                     f"{str(e)[:200]}")
+            note("If it mentions signing in or a bot, "
+                 "the site is blocking this server. "
+                 "Try another link, turn SOUND off, "
+                 "or run the app on your laptop.")
+            return
+        wait.empty()
     config, relay = rtc_config()
     relay_help(relay)
     note("Tap START on the video box. If it's "
          "quiet, tap the speaker icon.")
     slug = abs(hash(url)) % 10 ** 8
-    ctx = webrtc_streamer(
-        key=f"wl-sound-{slug}-{int(record)}-{start}",
-        mode=WebRtcMode.RECVONLY,
-        rtc_configuration=config,
-        media_stream_constraints={
-            "video": True,
-            "audio": True,
-        },
-        player_factory=factory,
-        video_html_attrs={
-            "autoPlay": True,
-            "controls": True,
-            "playsInline": True,
-            "style": {"width": "100%"},
-        },
-        video_frame_callback=callback,
-        audio_frame_callback=hear,
-        async_processing=True,
-    )
+    try:
+        ctx = _sound_box(slug, record, start, config,
+                         factory, callback, hear)
+    except Exception as e:
+        _sound_reset(state)
+        st.error("THE VIDEO COULDN'T START. "
+                 f"{str(e)[:200]}")
+        note("Press PLAY again, or turn SOUND off "
+             "for the silent player.")
+        return
     if ctx.state.playing:
         note("No picture after 30 seconds? Turn "
              "SOUND off above for the silent "
