@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,7 +27,6 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from aiortc.contrib.media import MediaRecorder
 from mediapipe.tasks import python as mpp
 from mediapipe.tasks.python import vision
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
@@ -2633,6 +2633,7 @@ class LiveProcessor:
         self.last_people = []
         self.voice = VoiceReader(cfg["base_s"])
         self.jaw = {}
+        self.recorder = None
 
     def set_cfg(self, cfg, glasses, rec=False):
         with self.lock:
@@ -2678,11 +2679,11 @@ class LiveProcessor:
             now = time.time()
             if self.cfg.get("budget") and \
                     now < self.next_find:
-                return draw_room(
+                return self._keep(draw_room(
                     bgr, self.last_people,
                     self.glasses, self.rec,
                     self._voice_state(),
-                )
+                ))
             t_find = time.time()
             found = self.finder.find(rgb, ms)
             if self.cfg.get("budget"):
@@ -2728,10 +2729,20 @@ class LiveProcessor:
                     if hint:
                         p["labels"] = p["labels"] + [hint]
             self.last_people = people
-            return draw_room(
+            return self._keep(draw_room(
                 bgr, people, self.glasses, self.rec,
                 voice,
-            )
+            ))
+
+    def _keep(self, out):
+        """Save the frame if recording."""
+        rec = self.recorder
+        if rec is not None:
+            try:
+                rec.add_frame(out)
+            except Exception:
+                pass
+        return out
 
     def _voice_state(self):
         """Voice panel, only once sound arrives
@@ -2743,6 +2754,12 @@ class LiveProcessor:
 
     def hear(self, frame):
         """Feed one audio frame (sound player)."""
+        rec = self.recorder
+        if rec is not None:
+            try:
+                rec.add_audio(frame)
+            except Exception:
+                pass
         if not self.cfg.get("voice", True):
             return
         mono, sr = audio_frame_to_mono(frame)
@@ -3240,6 +3257,109 @@ def page_upload():
 # RECORDINGS
 # ==============================
 
+class LiveRecorder:
+    """Saves live frames (and sound) as they
+    happen, then builds an MP4 on demand.
+
+    Everything is on disk the moment it is
+    shown, so a stream that ends abruptly
+    still leaves a full recording.
+    """
+
+    FPS_CAP = 15
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="welive_rec_")
+        self.lock = threading.Lock()
+        self.n = 0
+        self.t0 = None
+        self.t_end = None
+        self.last = 0.0
+        self.sr = None
+        self.pcm = os.path.join(self.dir, "sound.pcm")
+        self.built = False
+
+    def add_frame(self, bgr):
+        now = time.time()
+        with self.lock:
+            if now - self.last < 1 / self.FPS_CAP:
+                return
+            self.last = now
+            if self.t0 is None:
+                self.t0 = now
+            name = os.path.join(self.dir,
+                                f"{self.n:06d}.jpg")
+            self.n += 1
+            self.t_end = now
+        cv2.imwrite(name, bgr,
+                    [cv2.IMWRITE_JPEG_QUALITY, 85])
+
+    def add_audio(self, frame):
+        mono, sr = audio_frame_to_mono(frame)
+        self.sr = sr
+        with open(self.pcm, "ab") as f:
+            f.write(mono.astype(np.float32).tobytes())
+
+    def build(self, out_path):
+        """Join the saved frames into an MP4."""
+        if self.n < 2:
+            return False
+        span = max((self.t_end or 0) - (self.t0 or 0),
+                   0.5)
+        fps = max(1.0, min(self.n / span, 30.0))
+        exe = shutil.which("ffmpeg")
+        if not exe:
+            import imageio_ffmpeg
+
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [exe, "-y", "-loglevel", "error",
+               "-framerate", f"{fps:.3f}",
+               "-i", os.path.join(self.dir, "%06d.jpg")]
+        sound = (self.sr and os.path.exists(self.pcm)
+                 and os.path.getsize(self.pcm) > 1000)
+        if sound:
+            cmd += ["-f", "f32le", "-ar", str(self.sr),
+                    "-ac", "1", "-i", self.pcm]
+        cmd += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p"]
+        if sound:
+            cmd += ["-c:a", "aac", "-shortest"]
+        cmd += [out_path]
+        res = subprocess.run(cmd, capture_output=True,
+                             timeout=600)
+        self.built = res.returncode == 0
+        return self.built
+
+    def clear(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def recorder_for(key, record):
+    """This session's live recorder for a mode:
+    a fresh one each time RECORD starts."""
+    k = f"wl_lrec_{key}"
+    rec = st.session_state.get(k)
+    if not record:
+        return None
+    if rec is None or rec.built:
+        if rec is not None:
+            rec.clear()
+        rec = LiveRecorder()
+        st.session_state[k] = rec
+    return rec
+
+
+def finish_recording(key, path):
+    """Build the MP4 once the stream stops."""
+    rec = st.session_state.get(f"wl_lrec_{key}")
+    if rec is None or rec.built or rec.n < 2:
+        return
+    with st.spinner("SAVING YOUR RECORDING"):
+        if not rec.build(path):
+            st.error("COULDN'T SAVE THE RECORDING.")
+
+
 def rec_path(key):
     """One temp file per session and mode."""
     k = f"wl_rec_{key}"
@@ -3314,12 +3434,10 @@ def page_live():
              "overlay. Turn on before START.",
     )
     proc.set_cfg(cfg, glasses, record)
+    proc.recorder = recorder_for("live", record)
     if st.button("RESET BASELINES"):
         proc.reset()
     path = rec_path("live")
-
-    def recorder():
-        return MediaRecorder(path, format="mp4")
 
     def callback(frame):
         img = frame.to_ndarray(format="bgr24")
@@ -3350,14 +3468,13 @@ def page_live():
         },
         video_frame_callback=callback,
         async_processing=True,
-        out_recorder_factory=(
-            recorder if record else None
-        ),
     )
     if record:
         note("Recording while live. Tap STOP to "
              "finish, then download below.")
     if not ctx.state.playing:
+        proc.recorder = None
+        finish_recording("live", path)
         show_recording(path)
 
 
@@ -4001,6 +4118,10 @@ def page_browser():
         _sound_stop(
             st.session_state.get("wl_sound", {})
         )
+        held = st.session_state.get("wl_sound_proc")
+        if held is not None:
+            held[1].recorder = None
+        finish_recording("browser", path)
         show_recording(path)
         return
     url = url.strip()
@@ -4260,9 +4381,7 @@ def _sound_play(url, kind, live, info, proc,
             pass
         return frame
 
-    def recorder():
-        return MediaRecorder(path, format="mp4")
-
+    proc.recorder = recorder_for("browser", record)
     config, relay = rtc_config()
     relay_help(relay)
     note("Tap START on the video box. If it's "
@@ -4286,9 +4405,6 @@ def _sound_play(url, kind, live, info, proc,
         video_frame_callback=callback,
         audio_frame_callback=hear,
         async_processing=True,
-        out_recorder_factory=(
-            recorder if record else None
-        ),
     )
     if ctx.state.playing:
         note("No picture after 30 seconds? Turn "
@@ -4296,9 +4412,11 @@ def _sound_play(url, kind, live, info, proc,
              "player.")
     else:
         _sound_stop(state)
+        proc.recorder = None
         err = state.get("last_error")
         if err:
             st.error(f"THE STREAM STOPPED. {err[:200]}")
+        finish_recording("browser", path)
         show_recording(path)
 
 
