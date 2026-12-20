@@ -154,6 +154,14 @@ TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN).
   second for each person and the voice,
   with the biggest shift moments and a
   PLAY button to replay each one.
+- **Studio layout** (Upload, on by
+  default): a breakdown video with a face
+  mesh and hand tracking, close-ups of the
+  eyes and lips with live graphs, a hand
+  motion graph, a SHIFT % meter (green to
+  red), captions and a sound timeline.
+  SHIFT % is distance from the person's own
+  baseline, not a lie score.
 - **Write down the words** (Upload):
   speech to text with Whisper (tiny,
   English). Each big shift shows what was

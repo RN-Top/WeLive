@@ -1861,10 +1861,9 @@ def caption_at(words, t):
     return None
 
 
-def draw_caption(img, text, s):
-    """Subtitle bar, bottom centre."""
-    # The on-screen font only has plain
-    # letters, so tidy quotes and accents.
+def ascii_text(text):
+    """The on-screen font only has plain
+    letters, so tidy quotes and accents."""
     swap = {"\u2019": "'", "\u2018": "'",
             "\u201c": '"', "\u201d": '"',
             "\u2014": "-", "\u2013": "-"}
@@ -1872,7 +1871,12 @@ def draw_caption(img, text, s):
         text = text.replace(k, v)
     import unicodedata
     text = unicodedata.normalize("NFKD", text)
-    text = text.encode("ascii", "ignore").decode()
+    return text.encode("ascii", "ignore").decode()
+
+
+def draw_caption(img, text, s):
+    """Subtitle bar, bottom centre."""
+    text = ascii_text(text)
     h, w = img.shape[:2]
     th = max(1, int(2 * s))
     scale = 0.65 * s
@@ -1905,6 +1909,357 @@ def draw_caption(img, text, s):
         cv2.putText(img, ln, (x, y + lh), FONT, scale,
                     WHITE, th, cv2.LINE_AA)
         y += lh + pad * 2
+
+
+# ==============================
+# STUDIO LAYOUT (UPLOAD)
+# ==============================
+# A breakdown view: the clip with a face
+# mesh and hand tracking, close-ups of the
+# eyes and lips with live graphs, a SHIFT
+# meter, captions and a sound timeline.
+# SHIFT % = how far the person is from
+# their own baseline. It is not a lie
+# score: no software can measure lying.
+
+HAND_URL = (
+    "https://storage.googleapis.com/"
+    "mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/1/"
+    "hand_landmarker.task"
+)
+HAND_PATH = os.path.join(
+    tempfile.gettempdir(), "hand_landmarker.task"
+)
+_FC = vision.FaceLandmarksConnections
+MESH = [(c.start, c.end)
+        for c in _FC.FACE_LANDMARKS_TESSELATION]
+EYES = [(c.start, c.end) for c in
+        _FC.FACE_LANDMARKS_LEFT_EYE
+        + _FC.FACE_LANDMARKS_RIGHT_EYE]
+LIPS = [(c.start, c.end)
+        for c in _FC.FACE_LANDMARKS_LIPS]
+HAND_LINES = [
+    (c.start, c.end) for c in
+    vision.HandLandmarksConnections.HAND_CONNECTIONS
+]
+EYE_IDS = sorted({i for p in EYES for i in p})
+LIP_IDS = sorted({i for p in LIPS for i in p})
+
+S_W, S_H = 1440, 810
+BG = (20, 15, 12)
+PANEL = (34, 28, 24)
+GREY = (150, 150, 150)
+GREEN = (120, 220, 120)
+YELLOW = (60, 200, 240)
+RED = (80, 80, 240)
+
+
+@st.cache_resource
+def hand_model_path():
+    if not os.path.exists(HAND_PATH):
+        urllib.request.urlretrieve(HAND_URL, HAND_PATH)
+    return HAND_PATH
+
+
+def make_hand_landmarker(path):
+    base = mpp.BaseOptions(model_asset_path=path)
+    opts = vision.HandLandmarkerOptions(
+        base_options=base,
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2,
+        min_hand_detection_confidence=0.4,
+        min_tracking_confidence=0.4,
+    )
+    return vision.HandLandmarker.create_from_options(
+        opts
+    )
+
+
+def detect_hands(lm, rgb, ts_ms):
+    """List of (21, 2) arrays, values 0 to 1."""
+    img = mp.Image(
+        image_format=mp.ImageFormat.SRGB,
+        data=np.ascontiguousarray(rgb),
+    )
+    res = lm.detect_for_video(img, int(ts_ms))
+    return [
+        np.array([[p.x, p.y] for p in hand],
+                 dtype=np.float32)
+        for hand in res.hand_landmarks
+    ]
+
+
+def level_color(pct):
+    if pct >= 65:
+        return RED
+    if pct >= 35:
+        return YELLOW
+    return GREEN
+
+
+def waveform(path, max_s=None, bins=1200):
+    """Loudness envelope of the clip's sound
+    (only the part that was analyzed)."""
+    try:
+        c = av.open(path)
+        if not c.streams.audio:
+            c.close()
+            return None
+        rs = av.AudioResampler(
+            format="flt", layout="mono", rate=8000
+        )
+        chunks = []
+        got = 0
+        for frame in c.decode(audio=0):
+            for f in rs.resample(frame):
+                chunks.append(f.to_ndarray()[0])
+                got += f.samples
+            if max_s and got >= max_s * 8000:
+                break
+        c.close()
+    except Exception:
+        return None
+    if not chunks:
+        return None
+    x = np.abs(np.concatenate(chunks))
+    if max_s:
+        x = x[:int(max_s * 8000)]
+    n = len(x) // bins
+    if n < 1:
+        return None
+    env = x[:n * bins].reshape(bins, n).max(axis=1)
+    return env / max(float(env.max()), 1e-6)
+
+
+def shift_pct(z, watch_idx, n_cues):
+    """0-100: distance from own baseline."""
+    if z is None or np.isnan(z).any():
+        return None
+    vals = np.sort(np.abs(z[watch_idx]))[::-1][:3]
+    base = float(np.clip((vals.mean() - 0.5) / 3.5,
+                         0, 1))
+    return min(100.0, base * 100 + 15 * n_cues)
+
+
+def hand_state(hands, prev):
+    """(label, motion) for the hands."""
+    if not hands:
+        return "NO HANDS IN VIEW", 0.0
+    motion = 0.0
+    if prev and len(prev) == len(hands):
+        motion = float(np.mean([
+            np.abs(a - b).mean()
+            for a, b in zip(hands, prev)
+        ])) * 100
+    if len(hands) == 1:
+        return "ONE HAND", motion
+    gap = float(np.linalg.norm(hands[0][0] - hands[1][0]))
+    if gap < 0.15:
+        return "HANDS TOGETHER", motion
+    return "HANDS APART", motion
+
+
+def _put(img, text, org, scale, color, th=1):
+    cv2.putText(img, text, org, FONT, scale, color,
+                th, cv2.LINE_AA)
+
+
+def _trace(img, vals, box, color, lo=0.0, hi=1.0):
+    """Small line graph inside box."""
+    x0, y0, w, h = box
+    cv2.rectangle(img, (x0, y0), (x0 + w, y0 + h),
+                  PANEL, -1)
+    if len(vals) < 2:
+        return
+    v = np.clip((np.array(vals) - lo) / max(hi - lo,
+                1e-6), 0, 1)
+    xs = np.linspace(x0, x0 + w, len(v))
+    ys = y0 + h - 3 - v * (h - 6)
+    pts = np.stack([xs, ys], 1).astype(np.int32)
+    cv2.polylines(img, [pts], False, color, 2,
+                  cv2.LINE_AA)
+
+
+def _crop(frame, pts, ids, pad, out_w, out_h):
+    """Zoomed crop around some landmarks."""
+    h, w = frame.shape[:2]
+    p = pts[ids] * [w, h]
+    x1, y1 = p.min(0)
+    x2, y2 = p.max(0)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    bw = max(x2 - x1, 10) * pad
+    bh = bw * out_h / out_w
+    xa = int(np.clip(cx - bw / 2, 0, w - 2))
+    ya = int(np.clip(cy - bh / 2, 0, h - 2))
+    xb = int(np.clip(cx + bw / 2, xa + 2, w))
+    yb = int(np.clip(cy + bh / 2, ya + 2, h))
+    crop = cv2.resize(frame[ya:yb, xa:xb],
+                      (out_w, out_h))
+    sx = out_w / (xb - xa)
+    sy = out_h / (yb - ya)
+    mapped = (p - [xa, ya]) * [sx, sy]
+    return crop, mapped
+
+
+class Studio:
+    """Draws one studio frame at a time."""
+
+    def __init__(self, fps, total, wave, glasses):
+        self.fps = fps
+        self.total = max(total, 1)
+        self.wave = wave
+        self.glasses = glasses
+        self.eyes = []
+        self.lips = []
+        self.motion = []
+        self.pct = 0.0
+        self.prev_hands = None
+        self.hand_label = "NO HANDS IN VIEW"
+
+    def feed(self, extras_row, row, hands, pct):
+        """Update graphs from one analyzed frame."""
+        if extras_row is not None:
+            self.eyes.append(1 - float(extras_row[0]))
+        if row is not None:
+            self.lips.append(float(row[JAW]))
+        label, mot = hand_state(hands, self.prev_hands)
+        self.prev_hands = hands
+        self.hand_label = label
+        self.motion.append(mot)
+        for lst in (self.eyes, self.lips, self.motion):
+            del lst[:-120]
+        if pct is not None:
+            self.pct = 0.8 * self.pct + 0.2 * pct
+
+    def draw(self, frame, i, person, hands,
+             labels, caption, title):
+        canvas = np.full((S_H, S_W, 3), BG, np.uint8)
+        col = level_color(self.pct)
+        view = apply_lens(frame, self.glasses)
+        # Main video, letterboxed.
+        mx, my, mw, mh = 20, 46, 960, 540
+        fh, fw = view.shape[:2]
+        sc = min(mw / fw, mh / fh)
+        vw, vh = int(fw * sc), int(fh * sc)
+        ox = mx + (mw - vw) // 2
+        oy = my + (mh - vh) // 2
+        canvas[oy:oy + vh, ox:ox + vw] = cv2.resize(
+            view, (vw, vh)
+        )
+        _put(canvas, title, (20, 30), 0.6, (230, 230, 230))
+        if person is not None:
+            p = person * [vw, vh] + [ox, oy]
+            p = p.astype(np.int32)
+            dim = tuple(int(c * 0.45) for c in col)
+            for a, b in MESH:
+                cv2.line(canvas, tuple(p[a]), tuple(p[b]),
+                         dim, 1, cv2.LINE_AA)
+            for a, b in EYES + LIPS:
+                cv2.line(canvas, tuple(p[a]), tuple(p[b]),
+                         col, 2, cv2.LINE_AA)
+        for hand in hands or []:
+            q = (hand * [vw, vh] + [ox, oy]).astype(
+                np.int32)
+            for a, b in HAND_LINES:
+                cv2.line(canvas, tuple(q[a]), tuple(q[b]),
+                         col, 2, cv2.LINE_AA)
+            for pt in q:
+                cv2.circle(canvas, tuple(pt), 3,
+                           (240, 240, 240), -1,
+                           cv2.LINE_AA)
+        y = oy + 12
+        for lab in labels[:3]:
+            (tw, th), _ = cv2.getTextSize(lab, FONT,
+                                          0.5, 1)
+            cv2.rectangle(canvas, (ox + 10, y),
+                          (ox + 24 + tw, y + th + 12),
+                          (10, 10, 10), -1)
+            cv2.circle(canvas, (ox + 17, y + 6 + th // 2),
+                       3, col, -1)
+            _put(canvas, lab, (ox + 22, y + th + 5), 0.5,
+                 (235, 235, 235))
+            y += th + 18
+        # Right panel.
+        px, pw = 1000, 420
+        cv2.rectangle(canvas, (px, 46), (px + pw, 586),
+                      (28, 22, 18), -1)
+        _put(canvas, "SHIFT", (px + 14, 82), 0.9, col, 2)
+        txt = f"{int(round(self.pct))}%"
+        (tw, _), _ = cv2.getTextSize(txt, FONT, 0.9, 2)
+        _put(canvas, txt, (px + pw - 14 - tw, 82), 0.9,
+             col, 2)
+        cv2.rectangle(canvas, (px + 14, 94),
+                      (px + pw - 14, 100), PANEL, -1)
+        cv2.rectangle(
+            canvas, (px + 14, 94),
+            (px + 14 + int((pw - 28) * self.pct / 100),
+             100), col, -1)
+        cw, ch = pw - 28, 100
+        if person is not None:
+            for ids, conns, yy in ((EYE_IDS, EYES, 112),
+                                   (LIP_IDS, LIPS, 276)):
+                crop, mp_ = _crop(frame, person, ids,
+                                  1.5 if ids is EYE_IDS
+                                  else 1.8, cw, ch)
+                lut = {k: n for n, k in enumerate(ids)}
+                # Draw on the crop itself, so the
+                # lines stay inside their box.
+                for a, b in conns:
+                    pa = mp_[lut[a]].astype(int)
+                    pb = mp_[lut[b]].astype(int)
+                    cv2.line(crop, tuple(pa), tuple(pb),
+                             col, 1, cv2.LINE_AA)
+                canvas[yy:yy + ch, px + 14:px + 14 + cw] \
+                    = crop
+        _put(canvas, "EYELIDS", (px + 14, 230), 0.45,
+             GREY)
+        _trace(canvas, self.eyes, (px + 110, 216, cw - 96,
+               30), col)
+        _put(canvas, "LIPS", (px + 14, 394), 0.45, GREY)
+        _trace(canvas, self.lips, (px + 110, 380, cw - 96,
+               30), col, 0, 0.6)
+        _put(canvas, "HAND MOTION", (px + 14, 440), 0.45,
+             GREY)
+        _trace(canvas, self.motion, (px + 14, 452, cw,
+               60), col, 0, 3)
+        _put(canvas, self.hand_label, (px + 14, 534), 0.45,
+             GREY)
+        _put(canvas, "SHIFT = DISTANCE FROM OWN "
+             "BASELINE, NOT A LIE SCORE",
+             (px + 14, 572), 0.38, GREY)
+        # Caption.
+        if caption:
+            cap = ascii_text(caption)
+            (tw, _), _ = cv2.getTextSize(cap, FONT, 0.8, 2)
+            while tw > S_W - 80 and len(cap) > 10:
+                cap = cap[:-6] + "..."
+                (tw, _), _ = cv2.getTextSize(cap, FONT,
+                                             0.8, 2)
+            _put(canvas, cap, ((S_W - tw) // 2, 650), 0.8,
+                 (245, 245, 245), 2)
+        # Sound timeline.
+        wx, wy, ww, wh = 70, 690, S_W - 140, 60
+        if self.wave is not None:
+            n = len(self.wave)
+            for k in range(0, ww, 2):
+                a = float(self.wave[int(k / ww * n)])
+                hh = max(1, int(a * wh / 2))
+                cv2.line(canvas, (wx + k, wy + wh // 2 - hh),
+                         (wx + k, wy + wh // 2 + hh),
+                         (110, 110, 110), 1)
+        head = wx + int(ww * i / self.total)
+        cv2.line(canvas, (head, wy - 4),
+                 (head, wy + wh + 4), col, 2)
+        now = i / self.fps
+        end = self.total / self.fps
+        _put(canvas, f"{int(now // 60):02d}:"
+             f"{int(now % 60):02d}", (14, wy + 36), 0.45,
+             GREY)
+        _put(canvas, f"{int(end // 60):02d}:"
+             f"{int(end % 60):02d}",
+             (S_W - 60, wy + 36), 0.45, GREY)
+        return canvas
 
 
 # ==============================
@@ -1949,6 +2304,15 @@ def analyze(path, mpath, cfg, prog=None):
         mpath, cfg["faces"], cfg["search"]
     )
     ids = FaceIDs()
+    hand_lm = None
+    if cfg.get("studio"):
+        try:
+            hand_lm = make_hand_landmarker(
+                hand_model_path()
+            )
+        except Exception:
+            hand_lm = None
+    hands_all = []
     limit = int(cfg["max_s"] * fps)
     if n > 0:
         limit = min(limit, n)
@@ -1977,6 +2341,10 @@ def analyze(path, mpath, cfg, prog=None):
                 )
                 here.append((pid, pts))
             faces.append(here)
+            hands_all.append(
+                detect_hands(hand_lm, rgb, t * 1000)
+                if hand_lm is not None else []
+            )
             times.append(t)
             fidx.append(i)
         i += 1
@@ -1987,6 +2355,8 @@ def analyze(path, mpath, cfg, prog=None):
             )
     cap.release()
     finder.close()
+    if hand_lm is not None:
+        hand_lm.close()
     rows, extras = {}, {}
     for pid, got in seen.items():
         arr = np.full(
@@ -2003,6 +2373,7 @@ def analyze(path, mpath, cfg, prog=None):
         rows[pid] = arr
         extras[pid] = ex
     return {
+        "hands": hands_all,
         "extras": extras,
         "fps": fps,
         "total": i,
@@ -2011,6 +2382,73 @@ def analyze(path, mpath, cfg, prog=None):
         "faces": faces,
         "rows": rows,
     }
+
+
+def render_studio(path, data, events, cfg, glasses,
+                  out_path, prog, words, zs, wave):
+    """Pass 2, studio layout, for the person
+    on screen the most."""
+    cap, fps, _ = open_video(path)
+    writer = make_writer(out_path, fps)
+    hold = int(fps * 0.6)
+    fidx = data["fidx"]
+    total = data["total"]
+    pid = max(
+        zs, key=lambda p: int(
+            (~np.isnan(data["rows"][p][:, 0])).sum())
+    )
+    rows = data["rows"][pid]
+    extras = data["extras"][pid]
+    z = zs[pid]
+    watch = [AU_NAMES.index(n) for n in cfg["watch"]] \
+        or list(range(len(AU_NAMES)))
+    studio = Studio(fps, total, wave, glasses)
+    k = 0
+    person, hands = None, []
+    for i in range(total):
+        ok, bgr = cap.read()
+        if not ok:
+            break
+        bgr = fit(bgr, cfg["detail"])
+        if cfg["boost"]:
+            bgr = boost(bgr)
+        labels = _labels_at(i, pid, events, hold)
+        while k < len(fidx) and fidx[k] <= i:
+            person = None
+            for p_id, pts in data["faces"][k]:
+                if p_id == pid:
+                    person = pts
+            hands = data["hands"][k] if k < len(
+                data["hands"]) else []
+            ok_row = not np.isnan(rows[k]).any()
+            studio.feed(
+                extras[k] if ok_row else None,
+                rows[k] if ok_row else None,
+                hands,
+                shift_pct(z[k], watch, len(labels)),
+            )
+            k += 1
+        chips = list(labels)
+        if hands:
+            chips = [studio.hand_label.title()] + chips
+        looks = _looks_at(i, pid, events)
+        title = f"WE LIVE // P{pid}"
+        if looks:
+            title += f" / LOOKS {looks}"
+        img = studio.draw(
+            bgr, i, person, hands, chips,
+            caption_at(words, i / fps), title,
+        )
+        writer.append_data(
+            cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        )
+        if prog and i % 15 == 0:
+            prog.progress(
+                min(i / max(total, 1), 1.0),
+                text=f"DRAWING STUDIO  {i}/{total}",
+            )
+    cap.release()
+    writer.close()
 
 
 def find_all_events(data, cfg):
@@ -2080,8 +2518,13 @@ def _labels_at(i, pid, events, hold):
 
 
 def render(path, data, events, cfg, glasses,
-           out_path, prog=None, words=()):
+           out_path, prog=None, words=(), zs=None,
+           wave=None):
     """Pass 2: flags drawn on their own frames."""
+    if cfg.get("studio") and zs:
+        return render_studio(path, data, events, cfg,
+                             glasses, out_path, prog,
+                             words, zs, wave)
     cap, fps, _ = open_video(path)
     writer = make_writer(out_path, fps)
     hold = int(fps * 0.6)
@@ -2482,6 +2925,13 @@ def flag_settings(live=False):
         cfg["max_s"] = sb.slider(
             "SECONDS TO ANALYZE", 5, 120, 30,
         )
+        cfg["studio"] = sb.toggle(
+            "STUDIO LAYOUT", value=True,
+            help="Breakdown view: face mesh, hand "
+                 "tracking, eye and lip close-ups "
+                 "with graphs, SHIFT meter, "
+                 "captions and sound timeline.",
+        )
         cfg["transcribe"] = sb.toggle(
             "WRITE DOWN THE WORDS", value=True,
             help="Speech to text (Whisper), so "
@@ -2558,8 +3008,16 @@ def run_upload(upload, cfg, glasses):
             words = transcribe(
                 tmp_in.name, cfg["max_s"], bar
             )
+        wave = None
+        if cfg.get("studio"):
+            bar.progress(0.0, text="DRAWING THE "
+                                   "SOUND TIMELINE")
+            wave = waveform(
+                tmp_in.name,
+                data["total"] / data["fps"],
+            )
         render(tmp_in.name, data, events, cfg,
-               glasses, out_path, bar, words)
+               glasses, out_path, bar, words, zs, wave)
         bar.empty()
         with open(out_path, "rb") as f:
             video = f.read()
