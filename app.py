@@ -7,12 +7,14 @@ packages.txt, .streamlit/config.toml
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -3094,11 +3096,20 @@ FIRST_WAIT = 60
 FREEZE_S = 15
 
 
+def seek_to(container, start):
+    """Jump to a time (seconds), if asked."""
+    if start and start > 0:
+        try:
+            container.seek(int(start * 1_000_000))
+        except Exception:
+            pass
+
+
 class Source:
     """An open video, direct or through yt-dlp."""
 
     def __init__(self, url, kind, beat=None,
-                 info=None):
+                 info=None, start=0):
         self.proc = None
         self.log = None
         self.container = None
@@ -3107,6 +3118,7 @@ class Source:
                 url, timeout=20,
                 options={"rw_timeout": "20000000"},
             )
+            seek_to(self.container, start)
             return
         # Fast path: open the video's own web
         # address, found by the lookup.
@@ -3119,6 +3131,7 @@ class Source:
                     found[0], timeout=20,
                     options=_header_opts(found[1]),
                 )
+                seek_to(self.container, start)
                 return
             except Exception:
                 self.container = None
@@ -3129,6 +3142,9 @@ class Source:
             "-q", "-f", YT_FORMAT,
             "--hls-use-mpegts", "-o", "-",
         ]
+        if start:
+            cmd += ["--download-sections",
+                    f"*{start}-inf"]
         if info and os.path.exists(info):
             cmd += ["--load-info-json", info]
         else:
@@ -3391,7 +3407,7 @@ class Player:
 
 
 def run_link(url, kind, live, proc, record, path,
-             info=None, keep=None):
+             info=None, keep=None, start=0):
     """Play a link, reconnecting live feeds."""
     status = st.empty()
     player = Player(proc, record, path, keep)
@@ -3418,7 +3434,8 @@ def run_link(url, kind, live, proc, record, path,
                 # Retries look it up fresh.
                 src = Source(url, kind, beat,
                              info if attempt == 0
-                             else None)
+                             else None,
+                             start=start)
                 status.caption("WAITING FOR THE FIRST PICTURE")
                 shown = player.play(src)
                 status.empty()
@@ -3451,6 +3468,42 @@ def run_link(url, kind, live, proc, record, path,
         player.close()
 
 
+def parse_time(text):
+    """'1:15:00', '45:30', '90', '1h2m3s' ->
+    seconds, or 0 if it can't tell."""
+    text = (text or "").strip().lower()
+    if not text:
+        return 0
+    if ":" in text:
+        try:
+            parts = [float(x) for x in text.split(":")]
+        except ValueError:
+            return 0
+        sec = 0.0
+        for x in parts:
+            sec = sec * 60 + x
+        return int(sec)
+    m = re.fullmatch(
+        r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", text
+    )
+    if m and any(m.groups()):
+        h, mi, se = (int(g or 0) for g in m.groups())
+        return h * 3600 + mi * 60 + se
+    return 0
+
+
+def start_from_link(url):
+    """The t= or start= time in a link."""
+    q = urllib.parse.urlparse(url or "")
+    params = urllib.parse.parse_qs(q.query)
+    for key in ("t", "start"):
+        if key in params:
+            return parse_time(params[key][0])
+    if q.fragment.startswith("t="):
+        return parse_time(q.fragment[2:])
+    return 0
+
+
 def page_browser():
     sign("BROWSER", "ANY LINK THROUGH THE LENS")
     cfg, glasses = flag_settings(live=True)
@@ -3458,6 +3511,13 @@ def page_browser():
         "TYPE OR PASTE A LINK",
         placeholder="https://www.youtube.com/"
                     "@SkyNews/live",
+    )
+    start_txt = st.text_input(
+        "START AT (OPTIONAL)",
+        placeholder="e.g. 1:15:00 or 45:30",
+        help="Skip into a long video. A YouTube "
+             "link with &t= in it starts there "
+             "on its own.",
     )
     note("Live news, debates, YouTube, social "
          "video, a livestream, a video file or "
@@ -3486,8 +3546,14 @@ def page_browser():
         show_recording(path)
         return
     url = url.strip()
+    start = parse_time(start_txt) or start_from_link(url)
+    if start:
+        st.caption(f"STARTING AT {start // 3600}:"
+                   f"{start % 3600 // 60:02d}:"
+                   f"{start % 60:02d}")
     if sound:
         _browse(url, cfg, glasses, record, path,
+                start=start,
                 sound=True)
         return
     gate = stream_gate()
@@ -3504,7 +3570,7 @@ def page_browser():
 
     try:
         _browse(url, cfg, glasses, record, path,
-                keep=keep)
+                keep=keep, start=start)
     except Superseded:
         pass
     finally:
@@ -3588,7 +3654,7 @@ SOUND_FORMAT = (
 )
 
 
-def _sound_source(url, kind, info, state):
+def _sound_source(url, kind, info, state, start=0):
     """Open the link as a player with sound.
 
     Runs when the stream starts. Direct
@@ -3599,10 +3665,10 @@ def _sound_source(url, kind, info, state):
 
     _sound_stop(state)
     if kind == "direct":
-        return MediaPlayer(
+        return _seek_player(MediaPlayer(
             url, timeout=20,
             options={"rw_timeout": "20000000"},
-        )
+        ), start)
     # Fast path: if the lookup already found
     # a stream with sound (like CBS live),
     # play its address directly.
@@ -3611,15 +3677,17 @@ def _sound_source(url, kind, info, state):
         stream, headers = direct
         opts = _header_opts(headers)
         try:
-            return MediaPlayer(
+            return _seek_player(MediaPlayer(
                 stream, timeout=20, options=opts
-            )
+            ), start)
         except Exception:
             pass
     cmd = ytdlp_cmd() + [
         "-q", "-f", SOUND_FORMAT,
         "--hls-use-mpegts", "-o", "-",
     ]
+    if start:
+        cmd += ["--download-sections", f"*{start}-inf"]
     if info and os.path.exists(info):
         cmd += ["--load-info-json", info]
     else:
@@ -3661,6 +3729,17 @@ def direct_url(info, need_sound=False):
     return url, dict(data.get("http_headers") or {})
 
 
+def _seek_player(player, start):
+    """Jump a MediaPlayer ahead before it
+    starts playing."""
+    if start:
+        box = getattr(player, "_MediaPlayer__container",
+                      None)
+        if box is not None:
+            seek_to(box, start)
+    return player
+
+
 def _direct_with_sound(info):
     return direct_url(info, need_sound=True)
 
@@ -3698,7 +3777,7 @@ def _sound_stop(state):
 
 
 def _sound_play(url, kind, live, info, proc,
-                record, path):
+                record, path, start=0):
     """Stream the link with sound, through the
     lens, like a video call."""
     state = st.session_state.setdefault(
@@ -3706,7 +3785,8 @@ def _sound_play(url, kind, live, info, proc,
     )
 
     def factory():
-        return _sound_source(url, kind, info, state)
+        return _sound_source(url, kind, info, state,
+                             start)
 
     def callback(frame):
         img = frame.to_ndarray(format="bgr24")
@@ -3731,7 +3811,7 @@ def _sound_play(url, kind, live, info, proc,
          "quiet, tap the speaker icon.")
     slug = abs(hash(url)) % 10 ** 8
     ctx = webrtc_streamer(
-        key=f"wl-sound-{slug}-{int(record)}",
+        key=f"wl-sound-{slug}-{int(record)}-{start}",
         mode=WebRtcMode.RECVONLY,
         rtc_configuration=config,
         media_stream_constraints={
@@ -3765,7 +3845,7 @@ def _sound_play(url, kind, live, info, proc,
 
 
 def _browse(url, cfg, glasses, record, path,
-            sound=False, keep=None):
+            sound=False, keep=None, start=0):
     finding = st.empty()
 
     def beat(sec):
@@ -3828,10 +3908,10 @@ def _browse(url, cfg, glasses, record, path,
         st.session_state["wl_browser"] = proc
     if sound:
         _sound_play(url, kind, live, info, proc,
-                    record, path)
+                    record, path, start)
     else:
         run_link(url, kind, live, proc, record,
-                 path, info, keep)
+                 path, info, keep, start)
 
 
 # ==============================
