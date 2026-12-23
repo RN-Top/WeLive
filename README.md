@@ -48,13 +48,16 @@ files** instead.
 
 - **Upload** (works on Streamlit Cloud):
   upload a clip from the glasses. You
-  get the annotated video, a timeline,
-  a flag table and a CSV.
+  get the annotated video with the
+  original sound, a timeline, a flag
+  table and a CSV. DOWNLOAD saves the
+  video, sound included.
 - **Live camera** (works on Streamlit
   Cloud): computer webcam, phone back
   camera or phone front camera. Live,
-  with some lag. RECORD saves the video
-  with the overlay for download.
+  with some lag. RECORD saves as it
+  goes; press STOP and a download button
+  shows the MP4 with the overlay.
 - **Browser** (works on Streamlit Cloud):
   type or paste any link: live news,
   TV debates, YouTube, social video, a
