@@ -130,6 +130,10 @@ TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN).
   or NONE (normal video).
 - **Lens strength**: blends the lens with
   normal video.
+- **Seconds to analyze** (Upload): how
+  much of the clip to read, from the
+  start. Default 90 seconds, up to 5
+  minutes. The saved video is that long.
 - **Baseline seconds**: calm stretch at
   the start used as "normal".
 - **Spike threshold**: higher means

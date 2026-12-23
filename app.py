@@ -103,20 +103,45 @@ h1, h2, h3, h4 {
   font-size: 0.85rem;
 }
 
-.stButton > button {
-  background: #ffffff;
-  color: #000000;
-  border: 0;
-  border-radius: 0;
+.stButton button,
+.stDownloadButton button,
+.stFormSubmitButton button {
+  background: #ffffff !important;
+  color: #000000 !important;
+  border: 3px solid #ffffff !important;
+  border-radius: 0 !important;
   font-family: 'Anton', Impact, sans-serif;
   letter-spacing: 0.15em;
   text-transform: uppercase;
+  min-height: 3rem;
 }
 
-.stButton > button:hover {
-  background: #000000;
-  color: #ffffff;
-  outline: 2px solid #ffffff;
+.stButton button *,
+.stDownloadButton button *,
+.stFormSubmitButton button * {
+  color: #000000 !important;
+  font-family: 'Anton', Impact, sans-serif;
+  font-size: 1.05rem;
+}
+
+.stButton button:hover,
+.stDownloadButton button:hover,
+.stFormSubmitButton button:hover {
+  background: #000000 !important;
+  color: #ffffff !important;
+}
+
+.stButton button:hover *,
+.stDownloadButton button:hover *,
+.stFormSubmitButton button:hover * {
+  color: #ffffff !important;
+}
+
+.stButton button:disabled,
+.stButton button:disabled * {
+  background: #333333 !important;
+  color: #888888 !important;
+  border-color: #333333 !important;
 }
 </style>
 """
@@ -2976,7 +3001,11 @@ def flag_settings(live=False):
     if not live:
         sb.markdown("### SPEED")
         cfg["max_s"] = sb.slider(
-            "SECONDS TO ANALYZE", 5, 120, 30,
+            "SECONDS TO ANALYZE", 5, 300, 90,
+            step=5,
+            help="How much of the clip to read, "
+                 "from the start. Longer takes "
+                 "longer to finish.",
         )
         cfg["studio"] = sb.toggle(
             "STUDIO LAYOUT", value=True,
