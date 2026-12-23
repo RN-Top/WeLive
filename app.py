@@ -3211,6 +3211,15 @@ def show_results(res, cfg):
     st.video(res["video"],
              start_time=st.session_state.get(
                  "wl_jump", 0))
+    st.download_button(
+        "DOWNLOAD THE VIDEO",
+        res["video"],
+        file_name="we_live_reveal.mp4",
+        mime="video/mp4",
+        type="primary",
+        width="stretch",
+        key="wl_dl_reveal",
+    )
     m1, m2, m3 = st.columns(3)
     m1.metric("PEOPLE", len(res["z"]))
     m2.metric("FLAGS", len(res["events"]))
