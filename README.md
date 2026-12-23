@@ -52,6 +52,20 @@ files** instead.
   original sound, a timeline, a flag
   table and a CSV. DOWNLOAD saves the
   video, sound included.
+  **The read-out:** a plain-words summary
+  under the video (what was read, the
+  biggest shifts with what was being
+  said, what came up most, and how to
+  read it). The same cards play at the
+  end of the downloaded video, so people
+  watching it outside the app understand
+  it. DOWNLOAD THE READ-OUT saves it as
+  text.
+  **Face rescue:** when a face is small,
+  turned or lost, Upload zooms in where
+  it last was, then searches the picture
+  in tiles, so it keeps reading the same
+  person.
 - **Live camera** (works on Streamlit
   Cloud): computer webcam, phone back
   camera or phone front camera. Live,

@@ -338,30 +338,107 @@ def _same_face(a, b):
     return np.hypot(*(ca - cb)) < max(size * 0.5, 0.02)
 
 
+def _crop_faces(lm, rgb, box, size=512):
+    """Zoom into the area around where a
+    face was last seen and look again.
+
+    box: (x0, y0, x1, y1), values 0 to 1.
+    """
+    h, w = rgb.shape[:2]
+    cx = (box[0] + box[2]) / 2 * w
+    cy = (box[1] + box[3]) / 2 * h
+    side = max((box[2] - box[0]) * w,
+               (box[3] - box[1]) * h) * 2.6
+    side = int(min(max(side, 96), min(w, h)))
+    x0 = int(min(max(cx - side / 2, 0), w - side))
+    y0 = int(min(max(cy - side / 2, 0), h - side))
+    crop = rgb[y0:y0 + side, x0:x0 + side]
+    if crop.size == 0:
+        return []
+    crop = cv2.resize(crop, (size, size))
+    img = mp.Image(
+        image_format=mp.ImageFormat.SRGB,
+        data=np.ascontiguousarray(crop),
+    )
+    res = lm.detect(img)
+    out = []
+    for k, face in enumerate(res.face_landmarks):
+        pts = np.array(
+            [[(x0 + p.x * side) / w,
+              (y0 + p.y * side) / h]
+             for p in face],
+            dtype=np.float32,
+        )
+        shapes = {}
+        if k < len(res.face_blendshapes):
+            for cat in res.face_blendshapes[k]:
+                shapes[cat.category_name] = cat.score
+        out.append((pts, shapes))
+    return out
+
+
+def _box(pts):
+    return (float(pts[:, 0].min()),
+            float(pts[:, 1].min()),
+            float(pts[:, 0].max()),
+            float(pts[:, 1].max()))
+
+
 class FaceFinder:
     """Finds faces, with optional deep search.
 
     search 1 = whole frame only.
     search 2 or 3 = also zoom into a 2x2
     or 3x3 grid of tiles (slower).
+    rescue = when the whole frame finds
+    nobody, zoom in where the face last
+    was, then try tiles (for uploads).
     """
 
-    def __init__(self, path, faces, search):
+    def __init__(self, path, faces, search,
+                 rescue=False):
         self.path = path
         self.faces = faces
         self.search = search
+        self.rescue = rescue
         self.lm = make_landmarker(path, faces)
         self.tiles = None
-        if search > 1:
+        if search > 1 or rescue:
             self.tiles = make_tile_landmarker(path)
+        self.last_box = None
+        self.last_t = -99.0
+        self.rescued = 0
+        self.next_tiles = 0.0
 
     def matches(self, faces, search):
         return (faces == self.faces
                 and search == self.search)
 
+    def _rescue(self, rgb, t):
+        if (self.last_box is not None
+                and t - self.last_t < 4.0):
+            got = _crop_faces(
+                self.tiles, rgb, self.last_box
+            )
+            if got:
+                return got
+        # Full tile search is slow: after it
+        # fails, wait a second before trying
+        # again (b-roll, empty shots).
+        if t < self.next_tiles:
+            return []
+        for grid in (2, 3):
+            got = _tile_faces(self.tiles, rgb, grid)
+            if got:
+                return got
+        self.next_tiles = t + 1.0
+        return []
+
     def find(self, rgb, ts_ms):
+        t = ts_ms / 1000.0
         found = detect_all(self.lm, rgb, ts_ms)
-        if self.tiles is not None:
+        if self.tiles is not None and \
+                self.search > 1:
             extra = _tile_faces(
                 self.tiles, rgb, self.search
             )
@@ -370,12 +447,20 @@ class FaceFinder:
                        for f in found):
                     continue
                 found.append((pts, shapes))
+        if not found and self.rescue:
+            found = self._rescue(rgb, t)
+            if found:
+                self.rescued += 1
         # Biggest faces first, up to the limit.
         found.sort(
             key=lambda f: -(f[0][:, 0].max()
                             - f[0][:, 0].min())
         )
-        return found[:self.faces]
+        found = found[:self.faces]
+        if found:
+            self.last_box = _box(found[0][0])
+            self.last_t = t
+        return found
 
     def close(self):
         self.lm.close()
@@ -2317,10 +2402,12 @@ def make_writer(path, fps):
     )
 
 
-def add_sound(src, out_path):
+def add_sound(src, out_path, dur=None):
     """Copy the original sound onto the
     drawn video. Keeps the video if the
-    clip has no sound or ffmpeg fails."""
+    clip has no sound or ffmpeg fails.
+    dur: seconds of sound to keep (the
+    read-out cards after that are silent)."""
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -2334,9 +2421,13 @@ def add_sound(src, out_path):
         "-i", out_path, "-i", src,
         "-map", "0:v:0", "-map", "1:a:0?",
         "-c:v", "copy", "-c:a", "aac",
-        "-b:a", "128k", "-shortest",
-        "-movflags", "+faststart", tmp,
+        "-b:a", "128k",
     ]
+    if dur:
+        # Sound only under the real video;
+        # cut any extra past that point.
+        cmd += ["-af", f"atrim=0:{dur:.3f}"]
+    cmd += ["-movflags", "+faststart", tmp]
     try:
         r = subprocess.run(
             cmd, capture_output=True,
@@ -2365,9 +2456,13 @@ def analyze(path, mpath, cfg, prog=None):
     """
     cap, fps, n = open_video(path)
     finder = FaceFinder(
-        mpath, cfg["faces"], cfg["search"]
+        mpath, cfg["faces"], cfg["search"],
+        rescue=True,
     )
-    ids = FaceIDs()
+    # Uploads: keep a person's number
+    # through short misses so their
+    # baseline stays theirs.
+    ids = FaceIDs(max_jump=0.2, forget_s=4.0)
     hand_lm = None
     if cfg.get("studio"):
         try:
@@ -2418,6 +2513,7 @@ def analyze(path, mpath, cfg, prog=None):
                 text=f"READING FACES  {i}/{limit}",
             )
     cap.release()
+    rescued = finder.rescued
     finder.close()
     if hand_lm is not None:
         hand_lm.close()
@@ -2437,6 +2533,7 @@ def analyze(path, mpath, cfg, prog=None):
         rows[pid] = arr
         extras[pid] = ex
     return {
+        "rescued": rescued,
         "hands": hands_all,
         "extras": extras,
         "fps": fps,
@@ -2449,11 +2546,13 @@ def analyze(path, mpath, cfg, prog=None):
 
 
 def render_studio(path, data, events, cfg, glasses,
-                  out_path, prog, words, zs, wave):
+                  out_path, prog, words, zs, wave,
+                  cards=None):
     """Pass 2, studio layout, for the person
     on screen the most."""
     cap, fps, _ = open_video(path)
     writer = make_writer(out_path, fps)
+    wrote, shape = 0, None
     hold = int(fps * 0.6)
     fidx = data["fidx"]
     total = data["total"]
@@ -2506,13 +2605,18 @@ def render_studio(path, data, events, cfg, glasses,
         writer.append_data(
             cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         )
+        wrote += 1
+        shape = img.shape
         if prog and i % 15 == 0:
             prog.progress(
                 min(i / max(total, 1), 1.0),
                 text=f"DRAWING STUDIO  {i}/{total}",
             )
     cap.release()
+    if cards and shape is not None:
+        write_cards(writer, cards, shape, fps)
     writer.close()
+    return wrote / fps
 
 
 def find_all_events(data, cfg):
@@ -2583,14 +2687,18 @@ def _labels_at(i, pid, events, hold):
 
 def render(path, data, events, cfg, glasses,
            out_path, prog=None, words=(), zs=None,
-           wave=None):
-    """Pass 2: flags drawn on their own frames."""
+           wave=None, cards=None):
+    """Pass 2: flags drawn on their own frames.
+
+    Returns seconds of real video written
+    (the read-out cards come after)."""
     if cfg.get("studio") and zs:
         return render_studio(path, data, events, cfg,
                              glasses, out_path, prog,
-                             words, zs, wave)
+                             words, zs, wave, cards)
     cap, fps, _ = open_video(path)
     writer = make_writer(out_path, fps)
+    wrote, shape = 0, None
     hold = int(fps * 0.6)
     fidx = data["fidx"]
     total = data["total"]
@@ -2654,13 +2762,18 @@ def render(path, data, events, cfg, glasses,
         writer.append_data(
             cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         )
+        wrote += 1
+        shape = img.shape
         if prog and i % 15 == 0:
             prog.progress(
                 min(i / max(total, 1), 1.0),
                 text=f"DRAWING  {i}/{total}",
             )
     cap.release()
+    if cards and shape is not None:
+        write_cards(writer, cards, shape, fps)
     writer.close()
+    return wrote / fps
 
 
 # ==============================
@@ -3109,10 +3222,13 @@ def run_upload(upload, cfg, glasses):
                 tmp_in.name,
                 data["total"] / data["fps"],
             )
-        render(tmp_in.name, data, events, cfg,
-               glasses, out_path, bar, words, zs, wave)
+        cards = build_readout(data, events, words,
+                              zs)
+        dur = render(tmp_in.name, data, events, cfg,
+                     glasses, out_path, bar, words, zs,
+                     wave, cards)
         bar.progress(1.0, text="ADDING THE SOUND")
-        add_sound(tmp_in.name, out_path)
+        add_sound(tmp_in.name, out_path, dur)
         bar.empty()
         with open(out_path, "rb") as f:
             video = f.read()
@@ -3125,6 +3241,7 @@ def run_upload(upload, cfg, glasses):
             "times": data["times"],
             "face_pct": with_face / frames,
             "words": words,
+            "readout": cards,
         }
     finally:
         for p in (tmp_in.name, out_path):
@@ -3246,6 +3363,225 @@ def show_transcript(res):
         )
 
 
+# ==============================
+# READ-OUT (summary after a clip)
+# ==============================
+
+def _mmss(sec):
+    sec = int(max(sec, 0))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def _short(au):
+    """'AU4 BROW LOWER' -> 'BROW LOWER'."""
+    parts = str(au).split(" ", 1)
+    if parts[0].startswith("AU") and len(parts) > 1:
+        return parts[1]
+    return str(au)
+
+
+def main_person(data):
+    best, most = None, -1
+    for pid, arr in data["rows"].items():
+        n = int((~np.isnan(arr[:, 0])).sum())
+        if n > most:
+            best, most = pid, n
+    return best, most
+
+
+def build_readout(data, events, words, zs):
+    """Plain-words summary as cards:
+    [{"title": str, "lines": [str]}]."""
+    times = data["times"]
+    length = float(times[-1]) if len(times) else 0.0
+    frames = max(len(data["faces"]), 1)
+    pid, seen = main_person(data)
+    cards = []
+
+    # 1. What was read
+    lines = [f"LENGTH READ: {_mmss(length)}",
+             f"PEOPLE TRACKED: {len(zs)}"]
+    if pid is not None:
+        pct = seen / frames * 100
+        lines.append(f"MAIN PERSON: P{pid}, FACE "
+                     f"READ {pct:.0f}% OF THE TIME")
+        if pct < 50:
+            lines.append("FACE OFTEN HIDDEN, SMALL OR "
+                         "TURNED AWAY: READ WITH "
+                         "CAUTION")
+    else:
+        lines.append("NO FACE COULD BE READ")
+    if data.get("rescued"):
+        lines.append(f"FACE RECOVERED BY ZOOMING IN: "
+                     f"{data['rescued']} TIMES")
+    lines.append("NORMAL = THEIR OWN FIRST CALM "
+                 "SECONDS (THE BASELINE)")
+    cards.append({"title": "WHAT WAS READ",
+                  "lines": lines})
+
+    # 2. Biggest shifts, with what was said
+    rows = shift_table(events, length)
+    moments = shift_moments(rows, top=4)
+    lines = []
+    for sec, n, who in moments:
+        cue = "CUE" if n == 1 else "CUES"
+        lines.append(f"{_mmss(sec)}  {n} {cue}  "
+                     f"{' '.join(who)}")
+        said = ascii_text(words_near(words, sec, 2, 2))
+        if said:
+            if len(said) > 110:
+                said = said[:107] + "..."
+            lines.append(f'   "{said}"')
+    if not lines:
+        lines = ["NO CLEAR SHIFTS FROM BASELINE "
+                 "WITH THESE SETTINGS"]
+    cards.append({"title": "BIGGEST SHIFTS",
+                  "lines": lines})
+
+    # 3. What came up most (main person + voice)
+    me = f"P{pid}" if pid is not None else None
+    count = {}
+    looks = {}
+    for e in events:
+        k = e.get("kind")
+        if k == "voice":
+            key = "VOICE: " + _short(e["au"])
+        elif e.get("person") != me:
+            continue
+        elif k == "looks":
+            looks[_short(e["au"])] = \
+                looks.get(_short(e["au"]), 0) + 1
+            continue
+        elif k == "mask":
+            key = "MASK HINT: " + _short(e["au"])
+        else:
+            key = _short(e["au"])
+        count[key] = count.get(key, 0) + 1
+    lines = []
+    for key, n in sorted(count.items(),
+                         key=lambda x: -x[1])[:6]:
+        lines.append(f"{key}  x{n}")
+    if looks:
+        top = sorted(looks.items(),
+                     key=lambda x: -x[1])[:3]
+        lines.append("EXPRESSIONS SEEN: " + ", ".join(
+            f"{a} x{n}" for a, n in top))
+    if me in rows and length > 0:
+        busy = int((rows[me] > 0).sum())
+        lines.append(f"P{pid} OFF THEIR BASELINE ABOUT "
+                     f"{busy / max(length, 1) * 100:.0f}"
+                     f"% OF THE TIME")
+    if not lines:
+        lines = ["NOTHING STOOD OUT"]
+    cards.append({"title": "WHAT CAME UP MOST",
+                  "lines": lines})
+
+    # 4. How to read this
+    cards.append({"title": "HOW TO READ THIS", "lines": [
+        "A SHIFT = A CHANGE FROM THIS PERSON'S "
+        "OWN NORMAL",
+        "IT IS NOT PROOF OF LYING",
+        "STRESS, THE TOPIC, CAMERA ANGLE OR LIGHT "
+        "CAN CAUSE IT",
+        "WATCH WHAT THEY WERE SAYING AT EACH PEAK",
+        "",
+        "WE LIVE  //  LOOK CLOSER",
+    ]})
+    return cards
+
+
+def readout_text(cards):
+    out = ["WE LIVE // THE READ-OUT", ""]
+    for c in cards:
+        out.append(c["title"])
+        out += [f"  {l}" if l else "" for l in
+                c["lines"]]
+        out.append("")
+    return "\n".join(out)
+
+
+def _wrap(text, font, scale, thick, max_w):
+    words, lines, cur = text.split(" "), [], ""
+    for w in words:
+        test = (cur + " " + w).strip() if cur else w
+        if cv2.getTextSize(test, font, scale,
+                           thick)[0][0] <= max_w:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    lines.append(cur)
+    return lines
+
+
+def card_image(card, w, h):
+    """Black card, white sign title,
+    white block text: They Live style."""
+    img = np.zeros((h, w, 3), np.uint8)
+    font = cv2.FONT_HERSHEY_DUPLEX
+    u = max(w / 1000.0, h / 1500.0)
+    pad = int(40 * u)
+    # Title sign
+    ts = 1.5 * u
+    tt = max(2, int(3 * u))
+    (tw, th), _ = cv2.getTextSize(card["title"], font,
+                                  ts, tt)
+    sh = th + int(36 * u)
+    cv2.rectangle(img, (pad, pad),
+                  (w - pad, pad + sh), (255, 255, 255),
+                  -1)
+    cv2.putText(img, card["title"],
+                (pad + int(20 * u),
+                 pad + sh - int(18 * u)),
+                font, ts, (0, 0, 0), tt, cv2.LINE_AA)
+    # Body
+    bs = 0.75 * u
+    bt = max(1, int(1.6 * u))
+    y = pad + sh + int(55 * u)
+    step = int(42 * u)
+    for line in card["lines"]:
+        for part in _wrap(ascii_text(line), font, bs,
+                          bt, w - 2 * pad - 10):
+            if y > h - pad:
+                break
+            cv2.putText(img, part, (pad, y), font, bs,
+                        (255, 255, 255), bt,
+                        cv2.LINE_AA)
+            y += step
+    cv2.rectangle(img, (8, 8), (w - 9, h - 9),
+                  (255, 255, 255), 2)
+    return img
+
+
+def write_cards(writer, cards, shape, fps, secs=5.0):
+    h, w = shape[:2]
+    n = int(fps * secs)
+    for card in cards:
+        frame = cv2.cvtColor(card_image(card, w, h),
+                             cv2.COLOR_BGR2RGB)
+        for _ in range(n):
+            writer.append_data(frame)
+
+
+def show_readout(res):
+    cards = res.get("readout")
+    if not cards:
+        return
+    st.markdown("### THE READ-OUT")
+    note("A plain-words summary. The same cards "
+         "play at the end of the downloaded video.")
+    for c in cards:
+        st.markdown(f"**{c['title']}**")
+        st.text("\n".join(c["lines"]))
+    st.download_button(
+        "DOWNLOAD THE READ-OUT",
+        readout_text(cards),
+        file_name="we_live_readout.txt",
+        key="wl_dl_readout",
+    )
+
+
 def show_results(res, cfg):
     st.markdown("### THE REVEAL")
     st.video(res["video"],
@@ -3260,6 +3596,7 @@ def show_results(res, cfg):
         width="stretch",
         key="wl_dl_reveal",
     )
+    show_readout(res)
     m1, m2, m3 = st.columns(3)
     m1.metric("PEOPLE", len(res["z"]))
     m2.metric("FLAGS", len(res["events"]))
