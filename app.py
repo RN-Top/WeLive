@@ -2289,6 +2289,42 @@ def make_writer(path, fps):
     )
 
 
+def add_sound(src, out_path):
+    """Copy the original sound onto the
+    drawn video. Keeps the video if the
+    clip has no sound or ffmpeg fails."""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        exe = shutil.which("ffmpeg")
+    if not exe:
+        return False
+    tmp = out_path + ".snd.mp4"
+    cmd = [
+        exe, "-y", "-loglevel", "error",
+        "-i", out_path, "-i", src,
+        "-map", "0:v:0", "-map", "1:a:0?",
+        "-c:v", "copy", "-c:a", "aac",
+        "-b:a", "128k", "-shortest",
+        "-movflags", "+faststart", tmp,
+    ]
+    try:
+        r = subprocess.run(
+            cmd, capture_output=True,
+            timeout=300,
+        )
+        if r.returncode == 0 and \
+                os.path.getsize(tmp) > 0:
+            os.replace(tmp, out_path)
+            return True
+    except Exception:
+        pass
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    return False
+
+
 # ==============================
 # ANALYZE
 # ==============================
@@ -3035,6 +3071,8 @@ def run_upload(upload, cfg, glasses):
             )
         render(tmp_in.name, data, events, cfg,
                glasses, out_path, bar, words, zs, wave)
+        bar.progress(1.0, text="ADDING THE SOUND")
+        add_sound(tmp_in.name, out_path)
         bar.empty()
         with open(out_path, "rb") as f:
             video = f.read()
