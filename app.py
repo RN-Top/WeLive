@@ -1853,6 +1853,9 @@ def transcribe(path, max_s, prog=None):
             path, beam_size=1, vad_filter=True,
             condition_on_previous_text=False,
         )
+        dur = getattr(info, "duration", 0) or 0
+        if dur > 0:
+            max_s = min(max_s, dur)
         out = []
         for seg in segs:
             if seg.start > max_s:
@@ -3000,13 +3003,21 @@ def flag_settings(live=False):
     }
     if not live:
         sb.markdown("### SPEED")
-        cfg["max_s"] = sb.slider(
-            "SECONDS TO ANALYZE", 5, 300, 90,
-            step=5,
-            help="How much of the clip to read, "
-                 "from the start. Longer takes "
-                 "longer to finish.",
+        whole = sb.toggle(
+            "WHOLE CLIP", value=True,
+            help="Read and save the whole video "
+                 "(up to 10 minutes). Turn off to "
+                 "pick a shorter part.",
         )
+        if whole:
+            cfg["max_s"] = 600
+        else:
+            cfg["max_s"] = sb.slider(
+                "SECONDS TO ANALYZE", 5, 600, 90,
+                step=5,
+                help="How much of the clip to "
+                     "read, from the start.",
+            )
         cfg["studio"] = sb.toggle(
             "STUDIO LAYOUT", value=True,
             help="Breakdown view: face mesh, hand "
